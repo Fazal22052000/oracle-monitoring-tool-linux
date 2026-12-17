@@ -170,4 +170,169 @@ ORCL =
     )
   )
  
+ CDB_DATA =
+  (DESCRIPTION =
+    (ADDRESS = (PROTOCOL = TCP)(HOST = 192.168.20.24)(PORT = 1521))
+    (CONNECT_DATA =
+      (SERVER = DEDICATED)
+      (SERVICE_NAME = cdb_data)
+    )
+  )
  
+ 
+==========================================encrypted password steps=================================
+Flow 1: .env me naya password daala
+
+Aapke steps me node server.js --encrypt-env do baar likha hai. Ek baar hi chalana hai. Sahi version:
+
+bash
+cd /root/dashboard
+
+# .env me naya secret PLAIN text me likho (nano .env), phir:
+node server.js --encrypt-env            # ek baar; "✓ encrypted: ..." likhke khud exit hona chahiye
+cat .env                                # nayi value ab enc:v1:... dikhni chahiye
+
+node -c server.js
+pm2 restart oracle-dashboard
+ss -tlnp | grep 8080
+curl -I http://localhost:8080/
+pm2 logs oracle-dashboard --lines 50 --nostream
+pm2 save
+
+Agar --encrypt-env ke baad server start hone lage (listening dikhe), to Ctrl+C karo, Ctrl+Z nahi.
+
+Flow 2: Fresh server
+
+Aapka plan sahi hai, bas kuch cheezein add karni hain:
+
+bash
+# 1. Code copy karo (ye 4 files NAHI): .env, .oracle_db_registry.json, .oracle_db_registry.key, .oradeck_secrets.json
+#    Baaki sab copy karo: server.js, history_store*.js, oracle_ai_dashboard.html, package.json, .py files
+
+cd /root/dashboard
+npm install                                     # ← ye add karo
+
+# 2. Naya .env banao, secrets PLAIN text me
+nano .env
+
+# 3. Pehli baar start (sirf yahi ek baar pm2 start)
+pm2 start server.js --name oracle-dashboard
+
+# 4. Key file ban gayi? check karo aur backup lo
+ls -la .oracle_db_registry.key
+cp .oracle_db_registry.key /root/safe_backup/   # ← ye add karo
+
+# 5. .env encrypt
+node server.js --encrypt-env                    # exit hona chahiye (server start ho to Ctrl+C)
+cat .env                                        # enc:v1:... check
+
+# 6. Ab restart (start nahi)
+node -c server.js
+pm2 restart oracle-dashboard
+ss -tlnp | grep 8080
+curl -I http://localhost:8080/
+pm2 logs oracle-dashboard --lines 50 --nostream
+pm2 save
+pm2 startup
+
+
+
+
+==============================not copy below files in fresh server=============================================
+
+Fresh server ke liye final list
+Copy karo
+
+Node / dashboard
+
+server.js
+history_store.js
+history_store_postgres.js
+oracle_ai_dashboard.html
+package.json
+package-lock.json
+ecosystem.config.js (pehle cat karke dekho ki isme password ya ORADECK_SECRET_KEY na ho)
+oradeck_history.sql
+
+Python / Streamlit
+
+app.py
+Alert.py
+Checkup.py
+auth.py
+analysis_utils.py
+oracle_functions.py
+oracle_ui.py
+requirements.txt
+.streamlit/config.toml (upload size wali setting)
+
+Optional
+
+SEPARATE_AGENT.txt
+Copy mat karo
+
+Secret files
+
+.env
+.oracle_db_registry.json
+.oracle_db_registry.key
+.streamlit/secrets.toml (agar hai)
+
+Folders
+
+node_modules/
+history/
+alert_agent/
+.exadata_capacity_history/
+
+Kachra / purane backups
+
+{
+console.log('Oracle
+Object.values(x))
+db.id
+databases.json
+dashboard.zip
+details.txt
+
+Windows scripts
+
+start.bat
+start_agent.bat
+start_dashboard.bat
+
+=================================================port==========================================
+
+Code se check karke batata hoon.
+
+Aapke dashboard mein ye ports use hote hain. Ye sab `server.js` ke code se liye hain.
+
+## Dashboard ke apne ports
+
+| Port | Kaun use karta hai | Kaise badalte hain |
+|---|---|---|
+| **8080** | Main dashboard backend (`server.js`). Browser isi se baat karta hai, aur SSH terminal ka WebSocket (`/api/os/ssh-pty`) bhi isi par chalta hai. | Code mein fixed hai (`app.listen(8080)`), `.env` se nahi badalta. |
+| **8090** | Alert Agent, **sirf agar** use alag process mein chalate ho (`ORADECK_ROLE=agent`). Default `127.0.0.1` par sunta hai. | `AGENT_PORT` aur `AGENT_HOST` |
+| **8500** | Streamlit: `oracle_unified_dashboard.py` | Code mein fixed |
+| **8501** | Streamlit: `Checkup.py` (health check) | Code mein fixed |
+| **8502** | Streamlit: `Alert.py` (alert log) | Code mein fixed |
+| **8503** | Streamlit: `app.py` (AWR) | Code mein fixed |
+
+Streamlit ports 8500 se 8503 browser ko seedha nahi dikhane padte. Dashboard unhe `http://localhost:8080/streamlit-proxy/...` ke through serve karta hai. Agar Alert Agent alag process mein chalta hai, to dashboard `.env` mein `ALERT_AGENT_URL=http://127.0.0.1:8090` hona chahiye. Agar `ALERT_AGENT_URL` set nahi hai, to agent isi process ke andar chalta hai aur 8090 use nahi hota.
+
+## Dashboard jin ports par bahar jata hai
+
+| Port | Kahan | Kis liye |
+|---|---|---|
+| **1521** (default, aapke code mein ek jagah 1522 bhi hai) | Oracle database host | Database connection. Har database ka port uski connect string mein hota hai. |
+| **22** (default) | Database / OS server | SSH terminal, Batch commands, OS metrics. Har host ka port alag ho sakta hai. |
+| **587, 465, 25** | Mail server | Email alerts. `SMTP_PORT` set karo to wo pehle try hota hai. |
+| **5432** | PostgreSQL | Sirf agar history store `POSTGRES_URL` / `HISTORY_PG_URL` se Postgres use kar raha ho. |
+
+## Firewall ke liye kaam ki baat
+
+- **Browser se dashboard server tak:** sirf **8080** khula hona chahiye. Agar dashboard dusre PC se kholte ho, to us server par 8080 inbound allow karo.
+- **Dashboard server se bahar:** Oracle port (1521/1522), SSH port (22) aur mail port (587/465/25) outbound allow hone chahiye.
+- **Email ki problem** yahin se aa rahi hai, kyunki is server se mail ports blocked lagte hain. Isse `/api/email/diagnose` mein dekh sakte ho.
+
+Aapke project mein dusre ports ki `.env` ya `.py` files ho sakti hain jo mere paas nahi hain (jaise Streamlit apps ke andar ke ports). Ye list sirf uploaded `server.js` aur dashboard HTML par based hai.
