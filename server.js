@@ -10705,18 +10705,21 @@ function _startAgentProcess() {
 // ── Alert Agent (24x7 background monitoring + e-mail alerts) — module above ─────────────────────
 // Like history, it must NEVER stop the server from starting. Disable completely with ALERT_AGENT_DISABLED=1 in .env
 try {
-  if (process.env.ALERT_AGENT_DISABLED === '1') console.log('[alert-agent] disabled by ALERT_AGENT_DISABLED=1');
+  if (process.env.ALERT_AGENT_DISABLED === '1') { console.log('[alert-agent] disabled by ALERT_AGENT_DISABLED=1'); app.use('/api/alerts', (req, res) => res.status(503).json({ ok: false, error: 'The Alert Agent is switched off (ALERT_AGENT_DISABLED=1 in the dashboard .env).' })); }
   else if (ALERT_AGENT_URL && ORADECK_ROLE !== 'agent') { console.log('[alert-agent] runs as a separate process at', ALERT_AGENT_URL, '- this dashboard forwards to it and watches it'); _startAgentWatchdog(); }
   else if (require('fs').existsSync(require('path').join(__dirname, 'alert_agent.js'))) {      // alert_agent.js is next to server.js and no ALERT_AGENT_URL: the agent runs on THIS server, inside the dashboard, on the same port (8080)
     _alertAgentInst = require('./alert_agent.js').embed(app);
-    if (_alertAgentInst && _alertAgentInst.refused) console.log('[alert-agent] NOT started inside the dashboard: another agent already uses the folder alert_agent/ (see the message above).');
+    if (_alertAgentInst && _alertAgentInst.refused) {
+      console.log('[alert-agent] NOT started inside the dashboard: another agent already uses the folder alert_agent/ (see the message above).');
+      app.use('/api/alerts', (req, res) => res.status(503).json({ ok: false, error: 'The Alert Agent could not start inside this dashboard: another agent is already running on the folder alert_agent/. Stop that agent (for example: pm2 stop oradeck-agent), then restart the dashboard.' }));
+    }
     else console.log('[alert-agent] runs INSIDE this dashboard (same server, port 8080). To run it on another server instead: remove alert_agent.js from this server and set ALERT_AGENT_URL.');
   }
   else {                                                   // no alert_agent.js here and no ALERT_AGENT_URL: nothing to run
     console.log('[alert-agent] not connected: put alert_agent.js next to server.js (agent on this server), or set ALERT_AGENT_URL=http://<agent-server>:8090 and AGENT_TOKEN in .env (agent on another server), then restart.');
     app.use('/api/alerts', (req, res) => res.status(503).json({ ok: false, error: 'The Alert Agent is not connected. Put alert_agent.js next to server.js (same server), or set ALERT_AGENT_URL (and AGENT_TOKEN) in the dashboard .env (another server), then restart the dashboard.' }));
   }
-} catch (e) { console.error('[alert-agent] NOT STARTED (server continues without it):', e && e.stack || e); }
+} catch (e) { console.error('[alert-agent] NOT STARTED (server continues without it):', e && e.stack || e); try { const why = String((e && e.message) || e).slice(0, 200); app.use('/api/alerts', (req, res) => res.status(503).json({ ok: false, error: 'The Alert Agent could not start: ' + why + ' (see the dashboard log)' })); } catch (_) {} }
 
 // ── Start server ──────────────────────────────────────────────────────────────
 // FIX: Create the connection pool BEFORE listening so the first dashboard
