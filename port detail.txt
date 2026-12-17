@@ -1,0 +1,52 @@
+Dashboard server
+
+Andar aane wale (firewall me kholo)
+
+Port	Kisse	Kyun
+8080	Users ke browser	Dashboard (ye server.js me fixed hai)
+22	Sirf aapka admin IP	Server me login
+
+Bahar jaane wale
+
+Port	Kahan	Kyun
+1521 (ya jo aapke connection string me ho)	Database server	Saare dashboard queries
+8090	Agent server	Alert Agent panel
+22 (ya jo SSH port ho)	Database server	OS Terminal, server monitoring, sqlplus-over-SSH wale features
+443	api.mistral.ai	AI Analysis / AI Capacity Plan
+443	gmail.googleapis.com	Gmail se mail, sirf agar use karte ho
+587, 465, 25	Mail server	Mail bhejna. Code teeno try karta hai (pehle 587, phir 465, phir 25)
+123 UDP	NTP server	Time sync
+53	DNS	Naam se address
+
+Sirf server ke andar (bahar mat kholo)
+
+Port	Kya
+8500, 8501, 8502, 8503	Streamlit apps (127.0.0.1 par, 8080 ke through proxy hote hain)
+Alert Agent server
+
+Andar aane wale (firewall me kholo)
+
+Port	Kisse	Kyun
+8090	Sirf dashboard server ka IP	Panel ke saath baat (AGENT_PORT se badal sakte ho)
+22	Sirf aapka admin IP	Server me login
+
+Bahar jaane wale
+
+Port	Kahan	Kyun
+1521 (ya jo connection string me ho)	Database server	Agent ke checks
+22 (ya jo host me daala ho)	Database server	Server (OS) monitoring, Remote SSH
+587, 465, 25	Mail server	Alert emails (teeno try hote hain)
+443	Webhook URL, HEARTBEAT_URL	Sirf agar use karte ho
+123 UDP	NTP	Time sync
+53	DNS	Naam se address
+443	npm registry	Sirf install ya update ke waqt
+Database server
+
+Andar aane wale
+
+Port	Kisse
+1521	Dashboard server aur agent server
+22	Agent server aur dashboard server (OS monitoring, terminal)
+Users ke browser se bahar ka traffic
+
+Dashboard kholne par browser khud 443 par fonts.googleapis.com (fonts) se connect hota hai. Agar users ka internet band hai, to bas fonts nahi dikhenge. Dashboard chalega.
