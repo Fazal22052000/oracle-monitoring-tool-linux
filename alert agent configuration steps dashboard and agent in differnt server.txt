@@ -1,0 +1,249 @@
+Step 1: Purana backup lo
+Apna purana server.js aur dashboard HTML kisi alag folder me copy kar lo.
+
+Step 2: Files copy karo (dashboard wale server par)
+Naya server.js aur alert_agent.js dono dashboard ke folder me rakho.
+
+Step 3: Pehle sirf dashboard chala ke dekho
+server.js restart karo. Console me "[alert-agent] started" dikhna chahiye. Panel kholo, pehle jaisa chalna chahiye. Yahi check karta hai ki naya server.js sahi chal raha hai.
+
+Step 4: Agent server par tayyari
+
+4.1 Server me login karo
+Apne computer se terminal (Windows me PowerShell) kholo aur ye likho:
+
+ssh aapka_user@agent_server_ka_ip
+
+Password poochega, wo daalo. Ab aap agent wale server ke andar ho.
+
+4.2 Check karo ki Node.js hai ya nahi
+
+node -v
+v20.x.x jaisa kuch aaya to aage badho.
+command not found aaya to pehle Node.js install karo (apne IT/Linux admin se pooch lo, ya nodejs.org se LTS version).
+
+4.3 Agent ke liye folder banao
+
+mkdir ~/oradeck-agent
+cd ~/oradeck-agent
+
+mkdir folder banata hai aur cd us folder ke andar jaata hai.
+
+4.4 alert_agent.js file is folder me daalo
+Apne computer se file bhejo. Ye command apne computer ke terminal me chalao (server ke andar nahi):
+
+scp alert_agent.js aapka_user@agent_server_ka_ip:~/oradeck-agent/
+
+Ya WinSCP / FileZilla se alert_agent.js ko oradeck-agent folder me drag karo.
+
+Server ke terminal me check karo:
+
+ls
+
+Ye alert_agent.js dikhana chahiye.
+
+4.5 Zaroori packages install karo
+
+npm install express oracledb nodemailer ssh2
+
+Thoda time lagega. Aakhir me added ... packages jaisa likha aana chahiye.
+
+
+
+[root@test oradeck-agent]# node alert_agent.js --gen-key
+kgrTiRp775IYerSu1ZG41nqSfXV4DAAOFBStfCTKl0JOKNCF
+^ use this as ORADECK_SECRET_KEY (environment / service variable - NOT inside .env). Back it up.
+[root@test oradeck-agent]#
+
+
+4.6 .env file banao
+
+cp alert_agent.env.example .env
+nano .env
+
+Ye badlo:
+
+AGENT_HOST=0.0.0.0
+AGENT_TOKEN= ke baad lamba random text (30-40 akshar). Ise note kar lo, dashboard me yahi daalna hai.
+SMTP_USER= alerts bhejne wali email
+SMTP_PASS= us email ka password
+
+Save karo: Ctrl+O, Enter, Ctrl+X.
+
+AGENT_TOKEN ke liye ye karo:
+Ye ek password jaisa hai, jo dashboard aur agent ke beech ki pehchaan hai. Aapko kuch khaas nahi likhna, bas koi bhi lamba random text banana hai. Sabse aasan ye hai ki server par ye command chalao:
+[root@test oradeck-agent]# node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
+0a69ec4034c4ab8e1140a949bb072a6f3de1f6a12f4e42d8
+[root@test oradeck-agent]#
+
+
+4.7 .env file banao
+
+cp alert_agent.env.example .env
+nano .env
+
+Ye badlo:
+
+AGENT_HOST=0.0.0.0
+AGENT_TOKEN= ke baad upar wala text (bina quotes ke)
+SMTP_USER= alerts bhejne wali email
+SMTP_PASS= us email ka password
+
+Save karo: Ctrl+O, Enter, Ctrl+X.
+
+4.8 Passwords encrypt karo
+
+node alert_agent.js --encrypt-env
+
+✓ encrypted: SMTP_PASS, AGENT_TOKEN likha aana chahiye. Isi waqt agent folder me .oracle_db_registry.key file apne aap ban jaati hai (wahi key hai).
+
+4.9 Key file ka backup lo (zaroori)
+
+chmod 600 .oracle_db_registry.key .env
+cp .oracle_db_registry.key ~/backup_oradeck.key
+
+~/backup_oradeck.key ko apne computer ya password manager me save kar lo. Ye file khoyi to saved passwords kabhi wapas nahi aayenge.
+
+Step 5: Databases add karo (ek file se)
+
+5.1 File banao
+
+cp databases.example.json databases.json
+nano databases.json
+
+5.2 Apne databases likho (har database ke liye ek block):
+
+[
+  {
+    "id": "agent_orcl137",
+    "name": "ORCL137",
+    "user": "fazal",
+    "connectionString": "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.2.137)(PORT=1521))(CONNECT_DATA=(SERVER=DEDICATED)(SERVICE_NAME=orcl)))",
+    "password": "*** stored encrypted ***"
+  },
+  {
+    "id": "agent_orcl80",
+    "name": "ORCL80",
+    "user": "sys as sysdba",
+    "connectionString": "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.20.80)(PORT=1521))(CONNECT_DATA=(SERVER=DEDICATED)(SERVICE_NAME=cdb_data)))",
+    "password": "*** stored encrypted ***"
+  }
+]
+
+
+Har block ke baad comma , lagao (sirf aakhri block ke baad nahi), aur sab text double quotes " " me likho. Save karo.
+
+5.3 Import chalao
+
+node alert_agent.js --import-dbs
+
+✓ 2 database(s) saved ENCRYPTED ... aana chahiye. Ab databases.json me passwords ki jagah *** stored encrypted *** likha hoga. Ek baar cat databases.json karke dekh lo.
+
+
+
+5.4 Test karo
+
+Pehle asli id dekh lo:
+
+node alert_agent.js --list-dbs
+
+Pehle column me id dikhegi, jaise:
+
+agent_orcl     ORCL     fazal     [password encrypted]   ...
+
+Phir wahi id test me daalo:
+
+node alert_agent.js --test-db agent_orcl
+
+Agar --list-dbs me kuch nahi dikhe (No database yet), to import abhi nahi hua. Tab databases.json me password daalke ye chalao:
+
+node alert_agent.js --import-dbs
+
+node alert_agent.js --agent_orcl
+chmod 600 .alert_agent_databases.json
+
+✓ connected aur ✓ the user can read V$ views dikhna chahiye. V$ wali line fail ho to DBA se kaho: GRANT SELECT_CATALOG_ROLE TO <monitoring_user>;
+
+Step 3: Ek baar seedha chala ke dekho
+node alert_agent.js
+
+Ye line dikhni chahiye:
+
+✓ OraDeck ALERT AGENT running on http://0.0.0.0:8090 ... databases: 1 ... token: required
+
+Dikh gayi to Ctrl+C se band karo.
+
+Step 4: pm2 se hamesha ke liye chalao
+npm install -g pm2
+pm2 start alert_agent.js --name oradeck-agent
+pm2 save
+pm2 startup
+
+pm2 startup jo lambi sudo env ... line de, use waise hi chalao. Phir:
+
+pm2 install pm2-logrotate
+pm2 status
+pm2 logs oradeck-agent --lines 30
+
+online likha hona chahiye.
+
+PM2 se process restart karein
+
+pm2 restart oradeck-agent
+
+Step 5: Files ki permission
+chmod 600 .env .oracle_db_registry.key .alert_agent_databases.json databases.json
+cp .oracle_db_registry.key ~/backup_oradeck.key
+
+~/backup_oradeck.key ko apne computer ya password manager me save kar lo. Ye key khoyi to saved passwords wapas nahi aayenge.
+
+Step 6: Firewall aur time
+Agent server ka port 8090 sirf dashboard server ke IP ke liye kholo (IT/network team se).
+Agent server se DB (192.168.2.137:1521) aur mail ka port (587 ya 465) khula hona chahiye.
+Dono servers par timedatectl chalao. System clock synchronized: yes dikhna chahiye.
+
+Step 7: Dashboard ko agent se jodo
+
+Dashboard wale server ke .env me ye lines daalo:
+
+ALERT_AGENT_URL=http://192.168.2.148:8090
+AGENT_TOKEN=0a69ec4034c4ab8e1140a949bb072a6f3de1f6a12f4e42d8
+ALERT_FALLBACK_EMAILS=fazalshaikh860@gmail.com
+
+Token agent ke .env me ab enc:v1:... dikhega. Dashboard me wahi asli token daalna hai jo aapne Notepad me save kiya tha. Phir dashboard folder me:
+
+node server.js --encrypt-env
+
+aur dashboard restart karo.
+
+======================
+
+node alert_agent.js --list-dbs  ---db list karne ke liye database.json file me se 
+
+node alert_agent.js --remove-db agent_test_orcl  --db remove karne ke liye in database.json me se 
+
+
+======================================if u use dashboard and agent on same dahboard server==========================
+
+
+
+
+Mode	Kya karna hai	Kahan chalta hai
+Same server (aapka abhi ka maqsad)	alert_agent.js dashboard folder me rakho aur ALERT_AGENT_URL mat rakho (ya # laga do)	Dashboard ke andar, 8080 par
+Alag server (jisko chahiye wo kare)	Agent server par alert_agent.js pm2 se chalao, aur dashboard .env me ALERT_AGENT_URL + AGENT_TOKEN rakho	Agent apne server par, 8090 par
+
+Dono me dashboard ke code me kuch badalna nahi padta, aur kisi ko baad me mode badalna ho to sirf .env ki wahi line badalni hoti hai.
+
+Aapke liye (alag se same server par jaana)
+
+Pichle message ke Part 1 se Part 5 ke steps hi aapke steps hain. Chhota saar:
+
+Agent server par: pm2 stop oradeck-agent (purana agent band karo, warna mail 2 baar jayegi).
+Dashboard server par: server.js, alert_agent.js aur oracle_ai_dashboard.html, teeno dashboard folder me rakho (pehle backup lo).
+Dashboard .env me: ALERT_AGENT_URL aur AGENT_TOKEN ke aage # lagao.
+Dashboard restart: pm2 restart <dashboard-ka-naam> --update-env
+Logs me ye line dekho: [alert-agent] runs INSIDE this dashboard (same server, port 8080)
+Browser me Ctrl+F5 karo. Panel me "Agent server: Same server as the dashboard" dikhna chahiye.
+ORCL137, ORCL148, ORCL80 ke tab na dikhe to unhe dashboard ke Database Connections me add karo (ya databases.json + --import-dbs).
+
+Agent server ki key file dashboard server par copy mat karna. Wo us server ki apni key hai aur yahan passwords nahi khulenge.
