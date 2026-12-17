@@ -1,0 +1,14 @@
+[
+  {
+    "name": "PROD-ORCL",
+    "user": "oradeck_mon",
+    "connectionString": "192.168.1.10:1521/orcl",
+    "password": "type-the-password-here"
+  },
+  {
+    "name": "TEST-ORCL",
+    "user": "oradeck_mon",
+    "connectionString": "192.168.1.20:1521/testdb",
+    "password": "type-the-password-here"
+  }
+]
