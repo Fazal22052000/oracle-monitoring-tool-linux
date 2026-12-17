@@ -12,7 +12,22 @@ const XLSX = require('xlsx');
 const cors    = require('cors');
 const fs      = require('fs');
 const path    = require('path');
+const crypto  = require('crypto');
 const app     = express();
+
+// ── Alert Agent as a SEPARATE process (like the OEM agent) ───────────────────────────────────────
+// ORADECK_ROLE=agent : this process only runs the monitoring (own port AGENT_PORT, default 8090; only /api/alerts/* and /health)
+// ALERT_AGENT_URL=.. : the dashboard does NOT run the agent itself; it forwards /api/alerts/* to that agent and watches it
+// neither set       : old behaviour - the agent runs inside the dashboard process
+const ORADECK_ROLE = String(process.env.ORADECK_ROLE || '').toLowerCase();
+const ALERT_AGENT_URL = String(process.env.ALERT_AGENT_URL || '').replace(/\/+$/, '');
+if (ORADECK_ROLE === 'agent') { console.error('✗ ORADECK_ROLE=agent is no longer supported here. The Alert Agent is the separate file alert_agent.js: run  node alert_agent.js  on the agent server.'); process.exit(1); }
+if (ORADECK_ROLE === 'agent') app.use((req, res, next) => {
+  if (req.path === '/health') return res.json({ ok: true, role: 'agent', pid: process.pid, uptimeSec: Math.round(process.uptime()) });
+  if (!req.path.startsWith('/api/alerts')) return res.status(404).end();
+  const tok = process.env.AGENT_TOKEN; if (tok && req.headers['x-agent-token'] !== tok) return res.status(401).json({ ok: false, error: 'Bad agent token' });
+  next();
+});
 
 // ── PER-REQUEST DATABASE CONTEXT ─────────────────────────────────────────────
 // ══ CROSS-DATABASE CONTAMINATION FIX ═══════════════════════════════════════
@@ -72,25 +87,180 @@ function parseCreds(rawUser, rawPassword) {
 }
 
 
-// ── DB REGISTRY PERSISTENCE ───────────────────────────────────────────────────
-// Persists registered databases to disk so they survive server restarts.
-const REGISTRY_FILE = path.join(__dirname, '.oracle_db_registry.json');
+// ── DB REGISTRY PERSISTENCE (passwords ENCRYPTED at rest) ─────────────────────────────────────────────────────
+// Registered databases survive a server restart. The DB passwords are NEVER written as plain text:
+//   • AES-256-GCM, a fresh random IV for every password, and the database id is authenticated with it
+//     (an encrypted password cannot be copied onto another database entry).
+//   • KEY: set  ORADECK_SECRET_KEY=<long random text, 32+ characters>  in the server environment/.env  (recommended: the key is then
+//     NOT on disk next to the data).  Without it a random key is created once in  .oracle_db_registry.key  (next to this file, owner-only).
+//     Both the dashboard and the separate Alert Agent process use the same key. LOSE THE KEY = the saved passwords cannot be read:
+//     keep a backup of the key (or of ORADECK_SECRET_KEY) in your password vault.
+//   • Old plain-text files are converted automatically the first time the dashboard starts (nothing is lost, the data is verified first).
+//   • Every save is verified (decrypted again) before it replaces the file, and the file is replaced atomically.
+const REGISTRY_FILE     = path.join(__dirname, '.oracle_db_registry.json');
+const REGISTRY_KEY_FILE = path.join(__dirname, '.oracle_db_registry.key');
+const PW_PREFIX = 'enc:v1:';
+const _rawPwById = new Map();      // id -> encrypted text of a password that could not be decrypted (kept untouched, never overwritten)
+let _pwKey = null;
+const _sleepSync = ms => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch (_) {} };
+function _registryKey() {
+  if (_pwKey) return _pwKey;
+  const env = String(process.env.ORADECK_SECRET_KEY || '');
+  if (env) {
+    if (env.length < 16) throw new Error('ORADECK_SECRET_KEY is too short (use at least 16 characters, best 32+ random)');
+    return (_pwKey = crypto.scryptSync(env, 'oradeck-db-registry-v1', 32));
+  }
+  const rd = () => { try { return fs.readFileSync(REGISTRY_KEY_FILE, 'utf8').trim(); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
+  let hex = rd();
+  if (hex === null) {                                                   // first use: create the key; 'wx' = never overwrite an existing key
+    try { fs.writeFileSync(REGISTRY_KEY_FILE, crypto.randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' }); }
+    catch (e) { if (e.code !== 'EEXIST') throw e; }                      // the other process (dashboard / agent) created it first
+    hex = rd();
+  }
+  for (let i = 0; i < 6 && !/^[0-9a-f]{64}$/i.test(hex || ''); i++) { _sleepSync(100); hex = rd(); }   // the other process may still be writing it
+  if (!/^[0-9a-f]{64}$/i.test(hex || '')) throw new Error('the key file ' + REGISTRY_KEY_FILE + ' is damaged - restore it from your backup (a new key could not read the saved passwords)');
+  return (_pwKey = Buffer.from(hex, 'hex'));
+}
+function _pwEncrypt(plain, id) {
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', _registryKey(), iv);
+  c.setAAD(Buffer.from(String(id)));
+  const d = Buffer.concat([c.update(String(plain), 'utf8'), c.final()]);
+  return PW_PREFIX + iv.toString('hex') + ':' + c.getAuthTag().toString('hex') + ':' + d.toString('hex');
+}
+function _pwDecrypt(text, id) {                                          // throws when the key is wrong or the text was changed
+  const [iv, tag, d] = String(text).slice(PW_PREFIX.length).split(':');
+  const c = crypto.createDecipheriv('aes-256-gcm', _registryKey(), Buffer.from(iv, 'hex'));
+  c.setAAD(Buffer.from(String(id))); c.setAuthTag(Buffer.from(tag, 'hex'));
+  return Buffer.concat([c.update(Buffer.from(d, 'hex')), c.final()]).toString('utf8');
+}
+// file content -> entries with the password in plain text IN MEMORY only (as the rest of the server expects)
+function _registryRead(data) {
+  const out = { entries: [], legacy: 0, failed: [], raw: new Map() };
+  for (const db of (data && data.databases) || []) {
+    if (!db || !db.id || db.id === 'default') continue;
+    const e = { ...db };
+    if (typeof e.password === 'string' && e.password.startsWith(PW_PREFIX)) {
+      try { e.password = _pwDecrypt(db.password, db.id); }
+      catch (_) { out.raw.set(db.id, db.password); out.failed.push(e.name || e.id); e.password = ''; }
+    } else if (e.password) out.legacy++;
+    out.entries.push(e);
+  }
+  return out;
+}
 
 function saveRegistry() {
   try {
-    const entries = Array.from(_dbRegistry.values()).filter(db => db.id !== 'default');
-    fs.writeFileSync(REGISTRY_FILE, JSON.stringify({ activeId: _activeDBId, databases: entries }, null, 2), 'utf8');
-  } catch(e) { console.warn('[registry] Failed to save:', e.message); }
+    const mem = Array.from(_dbRegistry.values()).filter(db => db.id !== 'default');
+    const entries = mem.map(db => {
+      const o = { ...db };
+      if (o.password) o.password = _pwEncrypt(o.password, o.id);
+      else if (_rawPwById.has(o.id)) o.password = _rawPwById.get(o.id);         // could not be decrypted at load: keep it exactly as it was
+      return o;
+    });
+    const text = JSON.stringify({ activeId: _activeDBId, databases: entries }, null, 2);
+    // verify BEFORE replacing the file: every password must decrypt back to exactly what is in memory, and no plain text may be left
+    const chk = _registryRead(JSON.parse(text)), byId = new Map(mem.map(d => [d.id, d]));
+    if (chk.legacy) throw new Error('internal check: a password would have been written as plain text');
+    for (const e of chk.entries) { const m = byId.get(e.id); if (m && m.password && m.password !== e.password) throw new Error('internal check: password of "' + (m.name || m.id) + '" did not round-trip'); }
+    const tmp = REGISTRY_FILE + '.tmp-' + process.pid;
+    fs.writeFileSync(tmp, text, { mode: 0o600 });
+    for (let i = 0; ; i++) {                                                      // atomic replace (retry: on Windows the other process may be reading the file right now)
+      try { fs.renameSync(tmp, REGISTRY_FILE); break; }
+      catch (e) { if (i >= 4) { try { fs.unlinkSync(tmp); } catch (_) {} throw e; } _sleepSync(150); }
+    }
+    return true;
+  } catch (e) {
+    console.error('[registry] ✗ NOT SAVED - the database list was NOT written (passwords are never written unencrypted): ' + e.message);
+    return false;
+  }
 }
 
 function loadRegistry() {
   try {
     if (!fs.existsSync(REGISTRY_FILE)) return;
     const data = JSON.parse(fs.readFileSync(REGISTRY_FILE, 'utf8'));
-    (data.databases || []).forEach(db => { if (db.id && db.id !== 'default') _dbRegistry.set(db.id, db); });
+    const r = _registryRead(data);
+    r.entries.forEach(db => _dbRegistry.set(db.id, db));
+    r.raw.forEach((c, id) => _rawPwById.set(id, c));
     if (data.activeId && _dbRegistry.has(data.activeId)) _activeDBId = data.activeId;
-    console.log('[registry] Loaded', (data.databases||[]).length, 'saved database(s). Active:', _activeDBId);
+    console.log('[registry] Loaded', r.entries.length, 'saved database(s). Active:', _activeDBId);
+    if (r.failed.length) console.error('[registry] ✗ the saved password of ' + r.failed.join(', ') + ' could NOT be decrypted (ORADECK_SECRET_KEY changed, or ' + path.basename(REGISTRY_KEY_FILE) + ' lost/replaced?). Restore the original key and restart; the encrypted passwords stay untouched in the file. Or register those databases again.');
+    else if (r.legacy && ORADECK_ROLE !== 'agent') {            // old plain-text file: encrypt it now (only the dashboard does this, never the agent)
+      if (saveRegistry()) console.log('[registry] ✓ ' + r.legacy + ' saved database password(s) were stored as plain text - now ENCRYPTED (AES-256-GCM). Keep a backup of ' + (process.env.ORADECK_SECRET_KEY ? 'ORADECK_SECRET_KEY' : path.basename(REGISTRY_KEY_FILE)) + '.');
+      else console.error('[registry] ✗ could not encrypt the saved passwords - they are still plain text in ' + path.basename(REGISTRY_FILE) + '. Fix the message above (key file / ORADECK_SECRET_KEY) and restart.');
+    }
   } catch(e) { console.warn('[registry] Failed to load (starting fresh):', e.message); }
+}
+
+// ── ALL OTHER SECRETS ENCRYPTED TOO ────────────────────────────────────────────────────────────────────────────
+// 1) .env: any value written as  enc:v1:...  is decrypted at start-up (into memory only). Make them with:   node server.js --encrypt-env
+//    (ORADECK_SECRET_KEY itself can not be in .env - set it as a real environment / service variable, or let the key file be used)
+// 2) .oradeck_secrets.json: secrets entered in the dashboard (the AI / Mistral API key) - encrypted, never sent back to the browser
+function _decryptEnvSecrets() {
+  let n = 0; const bad = [];
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v !== 'string' || !v.startsWith(PW_PREFIX)) continue;
+    try { process.env[k] = _pwDecrypt(v, 'env:' + k); n++; }
+    catch (_) { process.env[k] = ''; bad.push(k); }                      // never use the encrypted text itself as a password
+  }
+  if (n) console.log('[secrets] ' + n + ' encrypted value(s) from .env decrypted into memory: ');
+  if (bad.length) console.error('[secrets] ✗ cannot decrypt ' + bad.join(', ') + ' from .env - wrong/missing key (ORADECK_SECRET_KEY or ' + path.basename(REGISTRY_KEY_FILE) + '). Those settings are EMPTY until the key is restored.');
+}
+_decryptEnvSecrets();
+
+const SECRETS_FILE = path.join(__dirname, '.oradeck_secrets.json');
+function _secretsRead() { try { const j = JSON.parse(fs.readFileSync(SECRETS_FILE, 'utf8')); return j && typeof j === 'object' ? j : {}; } catch (e) { return {}; } }
+function _secretGet(name) {
+  const t = _secretsRead()[name]; if (!t || typeof t !== 'string') return '';
+  try { return _pwDecrypt(t, 'secret:' + name); } catch (e) { console.error('[secrets] ✗ cannot decrypt "' + name + '" (wrong/missing key?): ' + e.message); return ''; }
+}
+function _secretSet(name, value) {                                       // '' removes it; returns true when written
+  try {
+    const all = _secretsRead();
+    if (value) all[name] = _pwEncrypt(value, 'secret:' + name); else delete all[name];
+    if (value && _pwDecrypt(all[name], 'secret:' + name) !== value) throw new Error('internal check: round trip failed');
+    const tmp = SECRETS_FILE + '.tmp-' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(all, null, 1), { mode: 0o600 });
+    for (let i = 0; ; i++) { try { fs.renameSync(tmp, SECRETS_FILE); break; } catch (e) { if (i >= 4) { try { fs.unlinkSync(tmp); } catch (_) {} throw e; } _sleepSync(150); } }
+    return true;
+  } catch (e) { console.error('[secrets] ✗ NOT SAVED "' + name + '": ' + e.message); return false; }
+}
+
+// node server.js --encrypt-env [path-to-.env]   : replaces every plain-text secret in .env by an encrypted value (verified, atomic, no plain-text backup is made)
+const _ENV_SECRET_RX = /^(ORACLE_PASSWORD|SMTP_PASS|AGENT_TOKEN|POSTGRES_URL|HISTORY_PG_URL|HEARTBEAT_URL|PGPASSWORD|[A-Z0-9_]*(_PASSWORD|_PASS|_SECRET|_TOKEN|_API_KEY|_APIKEY))$/i;
+function _encryptEnvFile(file) {
+  const raw = fs.readFileSync(file, 'utf8'), eol = raw.includes('\r\n') ? '\r\n' : '\n', lines = raw.split(/\r?\n/), out = [], done = [], skipped = [];
+  for (const line of lines) {
+    const m = /^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)(.*)$/.exec(line);
+    if (!m || /^\s*#/.test(line) || m[2] === 'ORADECK_SECRET_KEY' || !_ENV_SECRET_RX.test(m[2])) { out.push(line); continue; }
+    let v = m[4].trim(), quoted = false;
+    if (v.length >= 2 && (v[0] === '"' || v[0] === "'") && v[v.length - 1] === v[0]) { quoted = v[0]; v = v.slice(1, -1); }
+    if (!v || v.startsWith(PW_PREFIX)) { out.push(line); continue; }
+    if ((!quoted && /\s#/.test(v)) || (quoted === '"' && /\\/.test(v))) { skipped.push(m[2] + ' (has a # comment or backslash - encrypt it by hand)'); out.push(line); continue; }
+    out.push(m[1] + m[2] + m[3] + _pwEncrypt(v, 'env:' + m[2])); done.push([m[2], v]);
+  }
+  if (done.length) {
+    const text = out.join(eol), back = new Map();
+    for (const l of text.split(/\r?\n/)) { const mm = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(enc:v1:\S+)\s*$/.exec(l); if (mm) back.set(mm[1], mm[2]); }
+    for (const [k, v] of done) if (_pwDecrypt(back.get(k) || '', 'env:' + k) !== v) throw new Error('verification failed for ' + k + ' - the file was NOT changed');
+    let mode = 0o600; try { mode = fs.statSync(file).mode & 0o777; } catch (_) {}
+    const tmp = file + '.tmp-' + process.pid; fs.writeFileSync(tmp, text, { mode }); fs.renameSync(tmp, file);
+  }
+  return { done: done.map(x => x[0]), skipped };
+}
+if (process.argv.includes('--encrypt-env')) {
+  const i = process.argv.indexOf('--encrypt-env'), arg = process.argv[i + 1], cands = [arg && !arg.startsWith('--') ? arg : null, path.resolve(process.cwd(), '.env'), path.join(__dirname, '.env')].filter(Boolean);
+  const file = cands.find(f => fs.existsSync(f));
+  if (!file) { console.error('No .env file found (looked in: ' + cands.join(', ') + ')'); process.exit(1); }
+  try {
+    const r = _encryptEnvFile(file);
+    console.log('.env: ' + file);
+    console.log(r.done.length ? '✓ encrypted: ' + r.done.join(', ') : 'nothing to encrypt - no plain-text secret found (already encrypted?)');
+    if (r.skipped.length) console.log('⚠ skipped: ' + r.skipped.join('; '));
+    console.log('Key used: ' + (process.env.ORADECK_SECRET_KEY ? 'ORADECK_SECRET_KEY (environment)' : REGISTRY_KEY_FILE) + '   <- keep a backup of it; without it the encrypted values cannot be read.');
+    console.log('Restart the server. Plain values are gone from the file; no backup copy was made.');
+    process.exit(0);
+  } catch (e) { console.error('✗ ' + e.message); process.exit(1); }
 }
 
 // ── FIX 1: Global unhandled rejection handler — prevents process crash ────────
@@ -123,12 +293,20 @@ app.use(cors({
   credentials: true
 }));
 app.options('/{*path}', cors({ origin: true }));
+// where is the dashboard? (the Alert Agent page compares this with where the agent runs: same server or a different server)
+app.get('/api/alerts/deployment', (req, res) => {
+  const os_ = require('os'), cr_ = require('crypto'); let mid = ''; try { mid = require('fs').readFileSync('/etc/machine-id', 'utf8').trim(); } catch (e) {}
+  const ips = []; try { Object.values(os_.networkInterfaces()).forEach(l => (l || []).forEach(a => { if (a && !a.internal && a.family === 'IPv4') ips.push(a.address); })); } catch (e) {}
+  let agentHost = ''; try { agentHost = new URL(ALERT_AGENT_URL).hostname; } catch (e) {}
+  res.json({ ok: true, dashboard: { name: os_.hostname(), ips: ips.slice(0, 6), machineId: mid ? cr_.createHash('sha256').update('oradeck:' + mid).digest('hex').slice(0, 16) : '' }, agentUrlHost: agentHost });
+});
+if (ALERT_AGENT_URL && ORADECK_ROLE !== 'agent') app.use('/api/alerts', (req, res) => _agentProxy(req, res));   // before the body parser: the body is streamed through untouched
 app.use(express.json({ limit: '512kb' }));
 
 
 // ── Serve the dashboard frontend ──────────────────────────────────────────
 // saved history (users, audit, SQL …) must never be downloadable as a static file
-app.use(['/history', '/history_store.js'], (req, res) => res.status(404).end());
+app.use(['/history', '/history_store.js', '/alert_agent', '/alert_agent.js'], (req, res) => res.status(404).end());
 // SECURITY: do NOT use express.static(__dirname) - it makes the whole folder public (server.js with DB
 // credentials, package.json, ...). Only the dashboard HTML itself is served, nothing else from this folder.
 const DASHBOARD_NAMES = ['oracle_ai_dashboard.html', 'oracle_ai_dashboard__26_.html'];   // 2nd = name used by the browser download
@@ -176,7 +354,7 @@ const _defaultDB = {
   id               : 'default',
   name             : process.env.ORACLE_DB_NAME     || 'Default (orcl)',
   user             : process.env.ORACLE_USER        || 'fazal',
-  password         : process.env.ORACLE_PASSWORD    || 'FAZAL',
+  password         : process.env.ORACLE_PASSWORD    || '',          // no password is ever written in this file: set ORACLE_PASSWORD in .env (encrypt it with  node server.js --encrypt-env)
   connectionString : process.env.ORACLE_CONNECT_STRING ||
     '(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.2.148)(PORT=1522))(CONNECT_DATA=(SERVER=DEDICATED)(SERVICE_NAME=orcl)))'
 };
@@ -259,7 +437,7 @@ app.use((req, res, next) => {
 // History must NEVER be able to stop the server from starting: any problem here is logged and the server carries on.
 // (set HISTORY_DISABLED=1 in .env to switch the whole history feature off)
 try {
-  if (process.env.HISTORY_DISABLED === '1') console.log('[history] disabled by HISTORY_DISABLED=1');
+  if (process.env.HISTORY_DISABLED === '1' || ORADECK_ROLE === 'agent') console.log('[history] not started here (' + (ORADECK_ROLE === 'agent' ? 'agent process' : 'HISTORY_DISABLED=1') + ')');
   else require('./history_store')(app, currentDbId, { oracledb, getPool: () => getPool(currentDbId()), getPort: () => 8080, scopeKey, scopeOf: _scopeOf, collectorCtx: _collectorCtx, conInfo: currentConInfo });
 } catch (e) { console.error('[history] NOT STARTED (server continues without history):', e && e.stack || e); }
 
@@ -387,9 +565,9 @@ app.post('/api/oracle/databases', async (req, res) => {
   const id = 'db_' + Date.now();
   // Store the normalized (alias-stripped) connection string
   _dbRegistry.set(id, { id, name, user: regCreds.user, password, connectionString: cs });
-  saveRegistry();  // persist so this DB survives server restarts
+  const persisted = saveRegistry();  // persist (encrypted) so this DB survives server restarts
   console.log('✓ New database registered:', name, '(id=' + id + ')');
-  res.json({ ok: true, id, name, message: 'Database registered successfully' });
+  res.json({ ok: true, id, name, message: 'Database registered successfully', ...(persisted ? {} : { warning: 'The database works now but could NOT be saved to disk (see the server console) - it will be gone after a restart.' }) });
 });
 
 app.delete('/api/oracle/databases/:id', async (req, res) => {
@@ -563,12 +741,13 @@ async function _queryOnce(sql, binds, opts) {
     // switch happens concurrently with an in-flight request.
     const pool = await getPool(currentDbId());
     conn = await pool.getConnection();
-    conn.callTimeout = QUERY_TIMEOUT_MS; // real DB-level cancel on timeout
+    const { callTimeoutMs, ...execOpts } = opts || {};
+    conn.callTimeout = callTimeoutMs || QUERY_TIMEOUT_MS; // real DB-level cancel on timeout
     const result = await conn.execute(sql, binds || [], {
       outFormat  : oracledb.OUT_FORMAT_OBJECT,
       autoCommit : true,
       fetchTypeMap: new Map([[oracledb.CLOB, {type: oracledb.STRING}]]),
-      ...(opts || {})
+      ...execOpts
     });
     const rows = await Promise.all((result.rows || []).map(async row => {
       const clean = {};
@@ -589,6 +768,31 @@ async function _queryOnce(sql, binds, opts) {
   } catch(e) { throw e; }
   finally { if(conn) try { await conn.close(); } catch(e) {} } // returns conn to pool
 }
+
+// ── AI (Mistral) : the API key lives ONLY on the server, encrypted. The browser never holds it. ──────────────
+app.get('/api/ai/key', (req, res) => res.json({ set: !!_secretGet('mistral_api_key'), encrypted: true }));
+app.post('/api/ai/key', (req, res) => {
+  const k = String((req.body && req.body.key) || '').trim();
+  if (k.length < 10 || k.length > 300 || /\s/.test(k)) return res.status(400).json({ ok: false, error: 'That does not look like an API key' });
+  const ok = _secretSet('mistral_api_key', k);
+  res.status(ok ? 200 : 500).json(ok ? { ok: true, set: true } : { ok: false, error: 'The key could not be saved encrypted (see the server console)' });
+});
+app.delete('/api/ai/key', (req, res) => { const ok = _secretSet('mistral_api_key', ''); res.status(ok ? 200 : 500).json({ ok, set: false }); });
+app.post('/api/ai/chat', (req, res) => {
+  const key = _secretGet('mistral_api_key');
+  if (!key) return res.status(401).json({ message: 'No Mistral API key is saved on the server. Settings -> AI Agent Config -> paste the key and Save.' });
+  const b = req.body || {};
+  if (!Array.isArray(b.messages) || !b.messages.length) return res.status(400).json({ message: 'messages are required' });
+  const payload = JSON.stringify({ model: typeof b.model === 'string' && /^[\w.:-]{1,80}$/.test(b.model) ? b.model : 'mistral-large-latest',
+    max_tokens: Math.min(16000, Math.max(1, parseInt(b.max_tokens, 10) || 4000)), temperature: typeof b.temperature === 'number' ? b.temperature : 0, messages: b.messages });
+  const rq = require('https').request({ method: 'POST', hostname: 'api.mistral.ai', path: '/v1/chat/completions', timeout: 115000,
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key, 'Content-Length': Buffer.byteLength(payload) } }, up => {
+    res.status(up.statusCode || 502).type('application/json'); up.pipe(res);
+  });
+  rq.on('timeout', () => rq.destroy(new Error('Mistral did not answer in time')));
+  rq.on('error', e => { if (!res.headersSent) res.status(502).json({ message: 'Could not reach Mistral: ' + (e.code || e.message) }); else res.end(); });
+  rq.end(payload);
+});
 
 // ── DEFAULTS — lets the dashboard Auto-fill the correct connection string ─────
 // Returns the default DB config (credentials excluded) so the UI can pre-fill
@@ -835,6 +1039,44 @@ app.get('/api/oracle/sessions', async (req, res) => {
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
+// Session Monitor panel. Always returns the EXACT number of sessions per instance and status (same as
+//   SELECT COUNT(*) FROM GV$SESSION WHERE TYPE='USER' AND STATUS='ACTIVE' / 'INACTIVE'   (background processes are NOT counted)   -- GV$ gives the same numbers as V$ on a single instance and covers every node on RAC)
+// and, only when ?rows=1 (the Sessions panel is open), every ACTIVE and INACTIVE USER session (cap 20000 rows as a safety limit).
+// It is a separate route on purpose: /api/oracle/sessions (30 rows) is what the History collector records, so stored history keeps its size.
+app.get('/api/oracle/sessions-live', async (req, res) => {
+  try {
+    const wantRows = String(req.query.rows || '') === '1';
+    const ck = wantRows ? 'sessions_live_rows' : 'sessions_live_cnt';
+    const cached = cacheGet(ck);
+    if (cached) return res.json(cached);
+    const counts = await query(
+      `SELECT INST_ID, STATUS, COUNT(*) AS CNT
+         FROM GV$SESSION
+        WHERE TYPE = 'USER' AND STATUS IN ('ACTIVE','INACTIVE')
+        GROUP BY INST_ID, STATUS
+        ORDER BY INST_ID, STATUS`
+    );
+    let rows = [], capped = false;
+    if (wantRows) {
+      const CAP = 20000;
+      rows = await query(
+        `SELECT s.INST_ID, s.SID, s.SERIAL# AS SERIAL_NO, s.USERNAME, s.STATUS, s.TYPE, s.MACHINE,
+                SUBSTR(s.PROGRAM, 1, 30) AS PROGRAM, s.SQL_ID, s.LAST_CALL_ET AS ELAPSED_SEC,
+                s.WAIT_CLASS, s.EVENT, NVL(s.BLOCKING_SESSION, 0) AS BLOCKING_SESSION, s.BLOCKING_INSTANCE AS BLOCKING_INST_ID
+           FROM GV$SESSION s
+          WHERE s.TYPE = 'USER' AND s.STATUS IN ('ACTIVE','INACTIVE')
+          ORDER BY s.INST_ID, s.STATUS, s.LAST_CALL_ET DESC
+          FETCH FIRST ${CAP} ROWS ONLY`,
+        [], { fetchArraySize: 2000 }
+      );
+      capped = rows.length >= CAP;
+    }
+    const out = { counts, rows, capped };
+    cacheSet(ck, out);
+    res.json(out);
+  } catch(e) { res.status(500).json({ error: e.message }); }
+});
+
 // ── LOCKS ─────────────────────────────────────────────────────────────────────
 app.get('/api/oracle/locks', async (req, res) => {
   try {
@@ -905,6 +1147,146 @@ app.get('/api/oracle/tablespaces', async (req, res) => {
     cacheSetSlow('tablespaces', rows);
     res.json(rows);
   } catch(e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── CAPACITY SNAPSHOT (history-based capacity planning) ───────────────────────
+// One compact, READ-ONLY snapshot of everything the "Capacity Planning with History Data" report needs and that the older panels do not
+// store: tablespace MAXSIZE / autoextend, TEMP, SGA / PGA / sessions / processes / CPU PER RAC INSTANCE, ASM usable space, FRA, archive-log
+// and backup volume, datafile count.  The history collector saves it automatically (every ~15 min, see history_store.js); the report in
+// History Manager / Capacity Planning reads those saved snapshots.  Every part is queried on its own: if one fails (standby in MOUNT state,
+// missing privilege, old version) the rest is still returned and the reason is listed in "warnings".  No segment scans (nothing heavy).
+app.get('/api/oracle/capacity-snapshot', async (req, res) => {
+  try {
+    const cached = cacheGet('capacity-snapshot');
+    if (cached) return res.json(cached);
+    const warnings = [];
+    let _act = 0; const _wait = [];   // never more than 3 of these queries at once on the production database
+    const slot = async f => { while (_act >= 3) await new Promise(r => _wait.push(r)); _act++; try { return await f(); } finally { _act--; const n = _wait.shift(); if (n) n(); } };
+    const q = async (name, sql, fb) => {
+      try { return await slot(() => query(sql)); }
+      catch (e) { warnings.push(name + ': ' + String((e && e.message) || e).split('\n')[0].slice(0, 180)); return fb === undefined ? [] : fb; }
+    };
+    const g = (v, d) => { if (v === null || v === undefined || v === '' || isNaN(+v)) return null; const m = Math.pow(10, d === undefined ? 3 : d); return Math.round(+v * m) / m; };
+    const GB = 1073741824;
+    const [dbRows, conRows, instRows, sgaRows, parRows, pgaRows, osRows, limRows, metRows, tsRows, tempRows, sizeRows, fraRows, asmRows, archRows, bkRows, dfRows, undoRows, fraUseRows, logSwRows, logRows, asmExtRows, bkLastRows, tsLocRows, awrRows, dfMonthRows, arcDestRows] = await Promise.all([
+      q('database', `SELECT NAME, DB_UNIQUE_NAME, DATABASE_ROLE, OPEN_MODE, LOG_MODE FROM V$DATABASE`),
+      q('container', `SELECT SYS_CONTEXT('USERENV','CON_NAME') AS CON_NAME FROM DUAL`),
+      q('instances', `SELECT INST_ID, INSTANCE_NAME, HOST_NAME, STATUS, VERSION FROM GV$INSTANCE ORDER BY INST_ID`),
+      q('sga', `SELECT INST_ID, SUM(VALUE) AS V FROM GV$SGA GROUP BY INST_ID`),
+      q('parameters', `SELECT INST_ID, NAME, VALUE FROM GV$PARAMETER WHERE NAME IN ('sga_max_size','sga_target','pga_aggregate_target','pga_aggregate_limit','memory_target','cpu_count','db_files','cluster_database')`),
+      q('pga', `SELECT INST_ID, NAME, VALUE FROM GV$PGASTAT WHERE NAME IN ('total PGA allocated','maximum PGA allocated')`),
+      q('os', `SELECT INST_ID, STAT_NAME, VALUE FROM GV$OSSTAT WHERE STAT_NAME IN ('PHYSICAL_MEMORY_BYTES','FREE_MEMORY_BYTES','NUM_CPUS','LOAD')`),
+      q('limits', `SELECT INST_ID, RESOURCE_NAME, CURRENT_UTILIZATION AS CUR, MAX_UTILIZATION AS PEAK, LIMIT_VALUE AS LIM FROM GV$RESOURCE_LIMIT WHERE RESOURCE_NAME IN ('sessions','processes')`),
+      q('metrics', `SELECT INST_ID, METRIC_NAME, AVERAGE, MAXVAL FROM GV$SYSMETRIC_SUMMARY WHERE GROUP_ID = 2 AND METRIC_NAME IN ('Host CPU Utilization (%)','Buffer Cache Hit Ratio','Average Active Sessions','Physical Read Total IO Requests Per Sec','Physical Write Total IO Requests Per Sec','Physical Read Total Bytes Per Sec','Physical Write Total Bytes Per Sec','Redo Generated Per Sec','User Transaction Per Sec','Executions Per Sec','Logons Per Sec')`),
+      q('tablespaces', `SELECT d.tablespace_name AS NAME, d.contents AS CONTENTS, d.status AS STATUS,
+                NVL(a.bytes,0) AS ALLOC_B, NVL(a.bytes,0) - NVL(f.bytes,0) AS USED_B, NVL(a.maxb, NVL(a.bytes,0)) AS MAX_B, NVL(a.auto,'NO') AS AUTOEXT
+         FROM sys.dba_tablespaces d,
+              (SELECT tablespace_name, SUM(bytes) bytes, SUM(GREATEST(NVL(maxbytes,0), bytes)) maxb, MAX(autoextensible) auto FROM dba_data_files GROUP BY tablespace_name) a,
+              (SELECT tablespace_name, SUM(bytes) bytes FROM dba_free_space GROUP BY tablespace_name) f
+         WHERE d.tablespace_name = a.tablespace_name(+) AND d.tablespace_name = f.tablespace_name(+) AND d.contents != 'TEMPORARY'`),
+      q('temp', `SELECT t.tablespace_name AS NAME, NVL(f.bytes,0) AS ALLOC_B, NVL(f.maxb, NVL(f.bytes,0)) AS MAX_B, NVL(u.blocks,0) * t.block_size AS USED_B, u.maxblocks * t.block_size AS HW_B
+         FROM sys.dba_tablespaces t,
+              (SELECT tablespace_name, SUM(bytes) bytes, SUM(GREATEST(NVL(maxbytes,0), bytes)) maxb FROM dba_temp_files GROUP BY tablespace_name) f,
+              (SELECT tablespace_name, SUM(used_blocks) blocks, SUM(max_used_blocks) maxblocks FROM gv$sort_segment GROUP BY tablespace_name) u
+         WHERE t.contents = 'TEMPORARY' AND t.tablespace_name = f.tablespace_name(+) AND t.tablespace_name = u.tablespace_name(+)`),
+      q('sizes', `SELECT (SELECT NVL(SUM(bytes),0) FROM v$datafile) AS DF, (SELECT NVL(SUM(bytes),0) FROM v$tempfile) AS TF, (SELECT NVL(SUM(bytes*members),0) FROM v$log) + (SELECT NVL(SUM(bytes),0) FROM v$standby_log) AS LG,
+                         (SELECT NVL(SUM(block_size*file_size_blks),0) FROM v$controlfile) AS CF FROM DUAL`),
+      q('fra', `SELECT NAME, SPACE_LIMIT, SPACE_USED, SPACE_RECLAIMABLE FROM V$RECOVERY_FILE_DEST`),
+      q('asm', `SELECT dg.name AS NAME, dg.state AS STATE, dg.type AS REDUNDANCY, dg.total_mb AS TOTAL_MB, dg.free_mb AS FREE_MB, dg.usable_file_mb AS USABLE_MB, dg.required_mirror_free_mb AS REQ_MB,
+                (SELECT COUNT(*) FROM v$asm_disk d WHERE d.group_number = dg.group_number AND d.mode_status != 'ONLINE') AS OFFLINE_DISKS FROM v$asm_diskgroup dg`),
+      q('archive', `SELECT THREAD# AS THR, COUNT(*) AS N, SUM(B) AS BYTES FROM (SELECT THREAD#, SEQUENCE#, MAX(BLOCKS*BLOCK_SIZE) AS B FROM V$ARCHIVED_LOG
+                WHERE COMPLETION_TIME > SYSDATE - 1 AND STANDBY_DEST = 'NO' AND RESETLOGS_CHANGE# = (SELECT RESETLOGS_CHANGE# FROM V$DATABASE) GROUP BY THREAD#, SEQUENCE#) GROUP BY THREAD#`),
+      q('backup', `SELECT NVL(SUM(OUTPUT_BYTES),0) AS BYTES, COUNT(*) AS N, NVL(SUM(CASE WHEN STATUS LIKE 'FAILED%' THEN 1 ELSE 0 END),0) AS FAILED, NVL(MAX(ELAPSED_SECONDS),0) AS ELAPSED FROM V$RMAN_BACKUP_JOB_DETAILS WHERE START_TIME > SYSDATE - 1`),
+      q('datafiles', `SELECT (SELECT COUNT(*) FROM v$datafile) AS DF, (SELECT COUNT(*) FROM v$tempfile) AS TF FROM DUAL`),
+      // UNDO: EXPIRED extents are reusable, so the real need is ACTIVE + UNEXPIRED only (alloc - free would show ~100% on every healthy system)
+      q('undo', `SELECT tablespace_name AS NAME, SUM(bytes) AS BYTES FROM dba_undo_extents WHERE status IN ('ACTIVE','UNEXPIRED') GROUP BY tablespace_name`),
+      q('fra usage', `SELECT FILE_TYPE AS FT, PERCENT_SPACE_USED AS PU, PERCENT_SPACE_RECLAIMABLE AS PR, NUMBER_OF_FILES AS NF FROM V$RECOVERY_AREA_USAGE`),
+      q('log switches', `SELECT THREAD# AS THR, TO_CHAR(TRUNC(FIRST_TIME,'HH24'),'YYYY-MM-DD HH24') AS H, COUNT(*) AS N FROM V$LOG_HISTORY WHERE FIRST_TIME > SYSDATE - 1 GROUP BY THREAD#, TRUNC(FIRST_TIME,'HH24')`),
+      q('redo logs', `SELECT THREAD# AS THR, COUNT(*) AS GRPS, MIN(BYTES) AS BYTES, MAX(MEMBERS) AS MEMBERS FROM V$LOG GROUP BY THREAD#`),
+      // how far autoextend datafiles may still grow inside each ASM disk group (MAXSIZE - current size): compared with the real usable free space
+      q('autoextend room', `SELECT DG, SUM(ROOM) AS ROOM FROM (SELECT SUBSTR(file_name,2,INSTR(file_name,'/')-2) AS DG, GREATEST(maxbytes-bytes,0) AS ROOM FROM dba_data_files WHERE autoextensible='YES' AND file_name LIKE '+%' UNION ALL SELECT SUBSTR(file_name,2,INSTR(file_name,'/')-2), GREATEST(maxbytes-bytes,0) FROM dba_temp_files WHERE autoextensible='YES' AND file_name LIKE '+%') GROUP BY DG`),
+      q('last good backup', `SELECT MAX(END_TIME) AS T, (SYSDATE - MAX(END_TIME)) * 24 AS HRS FROM V$RMAN_BACKUP_JOB_DETAILS WHERE STATUS LIKE 'COMPLETED%' AND INPUT_TYPE IN ('DB FULL','DB INCR')`),
+      // WHERE each tablespace's datafiles live (ASM disk group or OS directory): needed to compare the database growth with the free space of exactly that place
+      q('datafile locations', `SELECT tablespace_name AS TS, CASE WHEN file_name LIKE '+%' THEN SUBSTR(file_name,1,INSTR(file_name,'/')-1) WHEN INSTR(file_name,'/',-1) > 1 THEN SUBSTR(file_name,1,INSTR(file_name,'/',-1)-1) ELSE file_name END AS LOC, SUM(bytes) AS BYTES, COUNT(*) AS N FROM dba_data_files GROUP BY tablespace_name, CASE WHEN file_name LIKE '+%' THEN SUBSTR(file_name,1,INSTR(file_name,'/')-1) WHEN INSTR(file_name,'/',-1) > 1 THEN SUBSTR(file_name,1,INSTR(file_name,'/',-1)-1) ELSE file_name END`),
+      // OPTIONAL long history: used space of the PERMANENT tablespaces at the last AWR snapshot of every month (last 13 months). Needs Diagnostics Pack; if not available the query fails
+      // quietly (warning only) and the report keeps using its own saved snapshots. Used by the capacity report to measure the monthly growth over a much longer period than the agent's own history.
+      q('awr monthly used space', `SELECT mon AS MON, snap_time AS SNAP_TIME, alloc_b AS ALLOC_B, used_b AS USED_B FROM (
+          SELECT TO_CHAR(x.snap_time,'YYYY-MM') AS mon, TO_CHAR(x.snap_time,'YYYY-MM-DD"T"HH24:MI:SS') AS snap_time, x.alloc_b, x.used_b,
+                 ROW_NUMBER() OVER (PARTITION BY TO_CHAR(x.snap_time,'YYYY-MM') ORDER BY x.snap_id DESC) AS rn
+          FROM (SELECT sn.snap_id, sn.snap_time, SUM(u.tablespace_size * t.block_size) AS alloc_b, SUM(u.tablespace_usedsize * t.block_size) AS used_b
+                FROM dba_hist_tbspc_space_usage u
+                JOIN (SELECT snap_id, dbid, MIN(begin_interval_time) AS snap_time FROM dba_hist_snapshot
+                      WHERE dbid = (SELECT dbid FROM v$database) AND begin_interval_time > ADD_MONTHS(SYSDATE, -13) GROUP BY snap_id, dbid) sn
+                  ON sn.snap_id = u.snap_id AND sn.dbid = u.dbid
+                JOIN dba_tablespaces t ON u.tablespace_id IN (SELECT ts# FROM v$tablespace WHERE name = t.tablespace_name)
+                WHERE t.contents = 'PERMANENT'
+                GROUP BY sn.snap_id, sn.snap_time) x
+        ) WHERE rn = 1 ORDER BY mon`),
+      // datafiles ADDED per month (the DBA's usual "growth per month" query: v$datafile creation_time, last 2 years). Counts new datafiles only - autoextend of existing files is not in it.
+      q('datafile growth by month', `SELECT TO_CHAR(creation_time,'RRRR-MM') AS MON, TO_CHAR(creation_time,'RRRR Month') AS MONTH_NAME, TRUNC(SUM(bytes)/1024/1024/1024, 2) AS GROWTH_GB, COUNT(*) AS N
+        FROM v$datafile WHERE creation_time > SYSDATE-360*2 GROUP BY TO_CHAR(creation_time,'RRRR-MM'), TO_CHAR(creation_time,'RRRR Month') ORDER BY 1`),
+      q('archive destination', `SELECT DESTINATION AS D FROM V$ARCHIVE_DEST WHERE STATUS = 'VALID' AND TARGET IN ('PRIMARY','LOCAL') AND DESTINATION IS NOT NULL`)
+    ]);
+
+    const db = dbRows[0] || {}, parNum = {}, byInst = (rows, f) => { const m = {}; for (const r of rows) { (m[r.INST_ID] = m[r.INST_ID] || {}); f(m[r.INST_ID], r); } return m; };
+    const par = byInst(parRows, (o, r) => { o[r.NAME] = r.VALUE; });
+    const pga = byInst(pgaRows, (o, r) => { o[r.NAME] = r.VALUE; });
+    const os = byInst(osRows, (o, r) => { o[r.STAT_NAME] = r.VALUE; });
+    const lim = byInst(limRows, (o, r) => { o[r.RESOURCE_NAME] = r; });
+    const met = byInst(metRows, (o, r) => { o[r.METRIC_NAME] = r; });
+    const sga = {}; for (const r of sgaRows) sga[r.INST_ID] = r.V;
+    const lv = v => { const n = Number(v); return isFinite(n) ? n : null; };      // 'UNLIMITED' -> null
+    const isRAC = String((Object.values(par)[0] || {}).cluster_database || '').toUpperCase() === 'TRUE' || instRows.length > 1;
+    const instances = instRows.map(i => {
+      const id = i.INST_ID, p = par[id] || {}, pg = pga[id] || {}, o = os[id] || {}, l = lim[id] || {}, m = met[id] || {};
+      const cpu = m['Host CPU Utilization (%)'] || {}, bh = m['Buffer Cache Hit Ratio'] || {}, aas = m['Average Active Sessions'] || {};
+      return { inst_id: id, name: i.INSTANCE_NAME, host: i.HOST_NAME, status: i.STATUS, version: i.VERSION,
+        sga_gb: g(sga[id] / GB), sga_max_gb: g(p.sga_max_size / GB), sga_target_gb: g(p.sga_target / GB), memory_target_gb: g(p.memory_target / GB),
+        pga_alloc_gb: g(pg['total PGA allocated'] / GB), pga_max_gb: g(pg['maximum PGA allocated'] / GB), pga_target_gb: g(p.pga_aggregate_target / GB), pga_limit_gb: g(p.pga_aggregate_limit / GB),
+        host_mem_gb: g(o.PHYSICAL_MEMORY_BYTES / GB), host_free_gb: g(o.FREE_MEMORY_BYTES / GB), cpu_count: lv(o.NUM_CPUS) || lv(p.cpu_count), load_1m: g(o.LOAD, 2),
+        sessions: l.sessions ? lv(l.sessions.CUR) : null, sessions_peak_since_startup: l.sessions ? lv(l.sessions.PEAK) : null, sessions_limit: l.sessions ? lv(l.sessions.LIM) : null,
+        processes: l.processes ? lv(l.processes.CUR) : null, processes_peak_since_startup: l.processes ? lv(l.processes.PEAK) : null, processes_limit: l.processes ? lv(l.processes.LIM) : null,
+        cpu_pct: g(cpu.AVERAGE, 1), cpu_max_pct: g(cpu.MAXVAL, 1), buffer_hit_pct: g(bh.AVERAGE, 1), aas: g(aas.AVERAGE, 2), aas_max: g(aas.MAXVAL, 2),
+        iops_r: g((m['Physical Read Total IO Requests Per Sec'] || {}).AVERAGE, 0), iops_w: g((m['Physical Write Total IO Requests Per Sec'] || {}).AVERAGE, 0),
+        iops_max: g(((m['Physical Read Total IO Requests Per Sec'] || {}).MAXVAL || 0) + ((m['Physical Write Total IO Requests Per Sec'] || {}).MAXVAL || 0), 0),
+        mbps_r: g((m['Physical Read Total Bytes Per Sec'] || {}).AVERAGE / 1048576, 2), mbps_w: g((m['Physical Write Total Bytes Per Sec'] || {}).AVERAGE / 1048576, 2),
+        mbps_max: g((((m['Physical Read Total Bytes Per Sec'] || {}).MAXVAL || 0) + ((m['Physical Write Total Bytes Per Sec'] || {}).MAXVAL || 0)) / 1048576, 2),
+        redo_mbps: g((m['Redo Generated Per Sec'] || {}).AVERAGE / 1048576, 3), redo_mbps_max: g((m['Redo Generated Per Sec'] || {}).MAXVAL / 1048576, 3),
+        tps: g((m['User Transaction Per Sec'] || {}).AVERAGE, 1), exec_ps: g((m['Executions Per Sec'] || {}).AVERAGE, 0), logons_ps: g((m['Logons Per Sec'] || {}).AVERAGE, 2) };
+    });
+    let limited = false, tablespaces = tsRows.map(t => ({ name: t.NAME, contents: t.CONTENTS, status: t.STATUS, alloc_gb: g(t.ALLOC_B / GB), used_gb: g(t.USED_B / GB), max_gb: g(t.MAX_B / GB), autoext: String(t.AUTOEXT).toUpperCase() === 'YES' }));
+    if (undoRows.length) { const um = {}; for (const u of undoRows) um[u.NAME] = g(u.BYTES / GB); for (const t of tablespaces) if (t.contents === 'UNDO' && um[t.name] !== undefined) { t.used_raw_gb = t.used_gb; t.used_gb = um[t.name]; } }
+    { const cn = (conRows[0] && conRows[0].CON_NAME) || ''; if (cn && cn !== 'CDB$ROOT' && !asmRows.length && !fraRows.length) warnings.push('Connected to container ' + cn + ': ASM, FRA and archive-log views are only visible from CDB$ROOT, so those sections stay empty for this container.'); }
+    if (!tablespaces.length) {      // no DBA_* views (standby in MOUNT state / no privilege): sizes only, from the control file
+      const fb = await q('tablespaces (control file)', `SELECT t.name AS NAME, SUM(d.bytes) AS ALLOC_B FROM v$datafile d JOIN v$tablespace t ON d.ts# = t.ts# GROUP BY t.name`);
+      if (fb.length) { limited = true; tablespaces = fb.map(t => ({ name: t.NAME, contents: 'PERMANENT', alloc_gb: g(t.ALLOC_B / GB), used_gb: null, max_gb: null, autoext: null })); }
+    }
+    const sz = sizeRows[0] || {}, fra = fraRows.map(f => ({ name: f.NAME, limit_gb: g(f.SPACE_LIMIT / GB, 2), used_gb: g(f.SPACE_USED / GB, 2), reclaimable_gb: g(f.SPACE_RECLAIMABLE / GB, 2) }));
+    const extRoom = {}; for (const e of asmExtRows) extRoom[String(e.DG || '').toUpperCase()] = g(e.ROOM / GB, 2);
+    const asm = asmRows.map(a => ({ ext_room_gb: extRoom[String(a.NAME || '').toUpperCase()] === undefined ? null : extRoom[String(a.NAME || '').toUpperCase()], name: a.NAME, state: a.STATE, redundancy: a.REDUNDANCY, total_gb: g(a.TOTAL_MB / 1024, 2), free_gb: g(a.FREE_MB / 1024, 2), usable_gb: g(a.USABLE_MB / 1024, 2), req_mirror_gb: g(a.REQ_MB / 1024, 2), offline_disks: Number(a.OFFLINE_DISKS) || 0 }));
+    const threads = archRows.map(r => ({ thread: r.THR, n: Number(r.N) || 0, gb: g(r.BYTES / GB, 3) }));
+    const dfc = dfRows[0] || {}, anyPar = Object.values(par)[0] || {};
+    const payload = {
+      v: 1, ts: Date.now(), role: db.DATABASE_ROLE || null, openMode: db.OPEN_MODE || null, dbName: db.NAME || null, dbUniqueName: db.DB_UNIQUE_NAME || null,
+      container: (conRows[0] && conRows[0].CON_NAME) || null, isRAC, version: (instRows[0] && instRows[0].VERSION) || null, limited,
+      instances, tablespaces,
+      temp: tempRows.map(t => ({ name: t.NAME, alloc_gb: g(t.ALLOC_B / GB), used_gb: g(t.USED_B / GB), max_gb: g(t.MAX_B / GB), max_used_gb: t.HW_B === null || t.HW_B === undefined ? null : g(t.HW_B / GB) })),
+      log_mode: db.LOG_MODE || null, archive_dest: arcDestRows.map(r => r.D),
+      sizes: { datafile_gb: g(sz.DF / GB, 2), tempfile_gb: g(sz.TF / GB, 2), redo_gb: g(sz.LG / GB, 2), controlfile_gb: g(sz.CF / GB, 3), physical_gb: g((Number(sz.DF) + Number(sz.TF) + Number(sz.LG) + Number(sz.CF)) / GB, 2) },
+      fra, asm,
+      archive: { gb24: g(threads.reduce((s, t) => s + (t.gb || 0), 0), 3), n24: threads.reduce((s, t) => s + t.n, 0), threads },
+      backup: { gb24: g(((bkRows[0] || {}).BYTES || 0) / GB, 3), jobs24: Number((bkRows[0] || {}).N) || 0, failed24: Number((bkRows[0] || {}).FAILED) || 0, elapsed_max_min: g(((bkRows[0] || {}).ELAPSED || 0) / 60, 1), last_ok_hours: (bkLastRows[0] && bkLastRows[0].HRS !== null && bkLastRows[0].HRS !== undefined) ? g(bkLastRows[0].HRS, 1) : null, never_ok: !!bkLastRows[0] && (bkLastRows[0].HRS === null || bkLastRows[0].HRS === undefined) },
+      datafile_months: dfMonthRows.map(r => ({ mon: r.MON, name: String(r.MONTH_NAME || '').trim(), gb: g(r.GROWTH_GB, 2), files: Number(r.N) || 0 })),
+      awr_monthly: awrRows.map(r => ({ month: r.MON, snap_time: r.SNAP_TIME, alloc_gb: g(r.ALLOC_B / GB, 2), used_gb: g(r.USED_B / GB, 2) })),
+      ts_locations: tsLocRows.map(r => ({ ts: r.TS, loc: r.LOC, gb: g(r.BYTES / GB, 2), files: Number(r.N) || 0 })),
+      fra_usage: fraUseRows.map(u => ({ type: u.FT, used_pct: g(u.PU, 1), reclaimable_pct: g(u.PR, 1), files: Number(u.NF) || 0 })),
+      redo: { threads: logRows.map(l => ({ thread: l.THR, groups: Number(l.GRPS) || 0, size_mb: g(l.BYTES / 1048576, 0), members: Number(l.MEMBERS) || 0 })), switches_by_hour: (() => { const t = {}; for (const r of logSwRows) { (t[r.THR] = t[r.THR] || []).push(Number(r.N) || 0); } return Object.keys(t).map(k => ({ thread: Number(k), peak_per_hour: Math.max.apply(null, t[k]), avg_per_hour: g(t[k].reduce((a, b) => a + b, 0) / 24, 1), total24: t[k].reduce((a, b) => a + b, 0) })); })() },
+      datafiles: { count: Number(dfc.DF) || 0, tempfiles: Number(dfc.TF) || 0, max: lv(anyPar.db_files) },
+      warnings
+    };
+    cacheSetSlow('capacity-snapshot', payload);
+    res.json(payload);
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── PERFORMANCE ───────────────────────────────────────────────────────────────
@@ -1003,6 +1385,9 @@ app.get('/api/oracle/performance-range', async (req, res) => {
     };
     const beginUTC = shiftToUTC(beginTime);
     const endUTC   = shiftToUTC(endTime);
+    if (beginUTC >= endUTC) {
+      return res.status(400).json({ error: 'Start Time must be earlier than End Time.' });
+    }
     const beginOra = toOraTS(beginTime);
     const endOra   = toOraTS(endTime);
 
@@ -1024,10 +1409,20 @@ app.get('/api/oracle/performance-range', async (req, res) => {
     if (!beginSnapRows.length || beginSnapRows[0].BEGIN_SNAP == null) {
       return res.status(404).json({ error: 'No AWR baseline snapshot found before the start time. Try widening the window or moving the start time back slightly.' });
     }
-    const beginSnap = beginSnapRows[0].BEGIN_SNAP;
+    let beginSnap = beginSnapRows[0].BEGIN_SNAP;
+    let widenedNote = null;
 
+    // AWR snapshots are normally hourly, so a short window ("Last 1h") often contains only ONE snapshot boundary.
+    // Instead of failing, use the snapshot just before the newest one as the baseline: the delta is then the real
+    // snapshot interval that ends at the last snapshot inside the range. The response says so (note / widened).
     if (beginSnap >= endSnap) {
-      return res.status(404).json({ error: 'Only one AWR snapshot found in this range — cannot compute a delta. Try a wider window (e.g. Last 2h).' });
+      const prevRows = await query(`SELECT MAX(snap_id) AS PREV_SNAP FROM DBA_HIST_SNAPSHOT WHERE snap_id < ${Number(endSnap)}`);
+      const prev = prevRows[0] && prevRows[0].PREV_SNAP;
+      if (prev == null) {
+        return res.status(404).json({ error: 'Only one AWR snapshot exists in this database — cannot compute a delta yet. Wait for the next snapshot (default: hourly).' });
+      }
+      beginSnap = prev;
+      widenedNote = 'Range contained only one AWR snapshot, so the delta shown is the last full snapshot interval before it (snap ' + beginSnap + ' → ' + endSnap + '). Pick a wider window to cover more snapshots.';
     }
 
     const snapCountRows = await query(
@@ -1113,6 +1508,8 @@ app.get('/api/oracle/performance-range', async (req, res) => {
     );
     res.json({
       mode:          'range',
+      widened:       !!widenedNote,
+      note:          widenedNote,
       beginSnap,
       endSnap,
       snapCount:      snapCountVal || 0,
@@ -1583,14 +1980,48 @@ app.get('/api/oracle/io-stats', async (req, res) => {
 // ── SQL SAFETY VALIDATOR ──────────────────────────────────────────────────────
 const DANGEROUS_SQL = /^\s*(DROP|TRUNCATE|DELETE|UPDATE|INSERT|MERGE|CREATE|ALTER|GRANT|REVOKE|EXECUTE|EXEC|BEGIN\s|DECLARE|CALL|RENAME|COMMENT\s+ON|AUDIT|NOAUDIT|PURGE|FLASHBACK|ADMINISTER)\b/i;
 
-function validateReadOnlySQL(sql) {
+// Things that must never run, even INSIDE a SELECT: package calls that sleep, lock, open network/file access or start jobs,
+// and row locks (SELECT ... FOR UPDATE). Checked on the scanned statement (strings blanked), so a LIKE '%FOR UPDATE%' filter is fine.
+const SIDE_EFFECT_SQL = /\b(DBMS_LOCK|DBMS_SESSION|DBMS_SCHEDULER|DBMS_JOB|DBMS_PIPE|DBMS_ALERT|DBMS_AQ|DBMS_AQADM|DBMS_JAVA|DBMS_SQL|DBMS_XMLQUERY|DBMS_XMLSAVE|DBMS_FILE_TRANSFER|DBMS_RESOURCE_MANAGER|DBMS_REDEFINITION|DBMS_DATAPUMP|DBMS_SYSTEM|DBMS_SPACE_ADMIN|DBMS_WORKLOAD_REPLAY|DBMS_WORKLOAD_CAPTURE|DBMS_FLASHBACK|DBMS_ROWID|UTL_HTTP|UTL_TCP|UTL_SMTP|UTL_MAIL|UTL_INADDR|UTL_URL|HTTPURITYPE|DBMS_STATS\s*\.\s*(GATHER|DELETE|SET|IMPORT|EXPORT|PUBLISH|PURGE|ALTER|CREATE|DROP|RESTORE|LOCK|UNLOCK|RESET|COPY|MERGE|FLUSH)\w*)\b|\bFOR\s+UPDATE\b/i;
+const QUERY_MAX_ROWS = Math.max(1000, parseInt(process.env.ORADECK_QUERY_MAX_ROWS, 10) || 50000);
+
+// opts.ai = true: the statement was written by the AI agent -> only ONE SELECT / WITH statement (or EXPLAIN PLAN FOR) is accepted, nothing else.
+// Comments removed and string literals blanked ('' / q'[..]'), quoted identifiers un-quoted - done by SCANNING (a '--' inside a string is NOT a comment),
+// so nothing can hide behind a comment marker or a quote.
+function _sqlStrip(sql) {
+  let out = '', i = 0; const n = sql.length;
+  while (i < n) {
+    const c = sql[i], d = sql[i + 1];
+    if (c === '-' && d === '-') { while (i < n && sql[i] !== '\n') i++; out += ' '; continue; }
+    if (c === '/' && d === '*') { const e = sql.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; out += ' '; continue; }
+    if ((c === 'q' || c === 'Q') && d === "'" && i + 2 < n && !/[\w$#]/.test(sql[i - 1] || ' ')) {
+      const open = sql[i + 2], close = { '[': ']', '{': '}', '(': ')', '<': '>' }[open] || open;
+      const e = sql.indexOf(close + "'", i + 3); i = e < 0 ? n : e + 2; out += "''"; continue;
+    }
+    if (c === "'") { i++; while (i < n) { if (sql[i] === "'") { if (sql[i + 1] === "'") { i += 2; continue; } break; } i++; } i++; out += "''"; continue; }
+    if (c === '"') { const e = sql.indexOf('"', i + 1); const id = e < 0 ? sql.slice(i + 1) : sql.slice(i + 1, e); i = e < 0 ? n : e + 1; out += ' ' + id.replace(/[^\w$#.]/g, '_') + ' '; continue; }
+    out += c; i++;
+  }
+  return out;
+}
+
+// opts.ai = true: the statement was written by the AI agent -> only ONE SELECT / WITH statement (or EXPLAIN PLAN FOR) is accepted, nothing else.
+function validateReadOnlySQL(sql, opts) {
   if (!sql || typeof sql !== 'string') return 'SQL is required';
-  const s = sql.trim().replace(/\/\*[\s\S]*?\*\//g, '').replace(/--[^\n]*/g, '');
-  if (s.length > 50000) return 'SQL too long (max 50,000 chars)';
-  if (/^\s*EXPLAIN\s+PLAN\s+(SET\s+STATEMENT_ID\s*=\s*'\w+'|FOR)\s/i.test(s)) return null;
+  if (sql.length > 50000) return 'SQL too long (max 50,000 chars)';
+  const ai = !!(opts && opts.ai);
+  if (ai && sql.length > 12000) return 'SQL too long for an AI request (max 12,000 chars)';
+  const s = _sqlStrip(sql).trim();
+  if (!s) return 'SQL is required';
+  if (SIDE_EFFECT_SQL.test(s)) return 'Statement uses a function or clause that is not allowed in read-only mode (sleep/lock/network/file/job packages, FOR UPDATE)';
+  if (/^\s*EXPLAIN\s+PLAN\s+(SET\s+STATEMENT_ID\s*=\s*''|FOR)\s/i.test(s)) return null;
   if (DANGEROUS_SQL.test(s)) {
     const match = s.match(/^\s*(\w+)/);
     return `Statement type '${match?.[1]||'unknown'}' is not allowed — only SELECT/WITH queries are permitted`;
+  }
+  if (ai) {
+    if (!/^\s*\(*\s*(SELECT|WITH)\b/i.test(s)) return 'The AI agent may only run SELECT / WITH statements';
+    if (/;\s*\S/.test(s)) return 'Only one statement is allowed';
   }
   return null;
 }
@@ -1599,11 +2030,11 @@ function validateReadOnlySQL(sql) {
 app.post('/api/oracle/query', async (req, res) => {
   try {
     const sql = req.body.sql;
-    const err = validateReadOnlySQL(sql);
+    const err = validateReadOnlySQL(sql, { ai: req.body.ai === true });
     if (err) return res.status(400).json({ error: err });
-    const rows = await query(sql);
+    const rows = await query(sql, [], { maxRows: QUERY_MAX_ROWS });       // a runaway SELECT can no longer pull millions of rows into the server's memory
     const cols = rows.length ? Object.keys(rows[0]) : [];
-    res.json({ columns: cols, rows: rows.map(r => Object.values(r)), elapsed: Date.now() });
+    res.json({ columns: cols, rows: rows.map(r => Object.values(r)), elapsed: Date.now(), ...(rows.length >= QUERY_MAX_ROWS ? { truncated: true, maxRows: QUERY_MAX_ROWS } : {}) });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1621,10 +2052,11 @@ app.post('/api/oracle', async (req, res) => {
 // ── FULL SQL TEXT ─────────────────────────────────────────────────────────────
 app.get('/api/oracle/sql-text/:sqlId', async (req, res) => {
   try {
+    if (!/^[A-Za-z0-9]{1,20}$/.test(String(req.params.sqlId))) return res.status(400).json({ error: 'invalid sql_id' });
     const rows = await query(
       `SELECT SQL_FULLTEXT FROM GV$SQLAREA
-       WHERE SQL_ID = '${req.params.sqlId}'
-       FETCH FIRST 1 ROWS ONLY`
+       WHERE SQL_ID = :sqlid
+       FETCH FIRST 1 ROWS ONLY`, { sqlid: req.params.sqlId }
     );
     if(rows.length) {
       res.json({ sql_id: req.params.sqlId, sql_text: rows[0].SQL_FULLTEXT ? rows[0].SQL_FULLTEXT.toString() : '' });
@@ -4382,7 +4814,7 @@ app.get('/api/oracle/dataguard', async (req, res) => {
     const dbInfo = await query(
       `SELECT DB_UNIQUE_NAME, DATABASE_ROLE, PROTECTION_MODE, PROTECTION_LEVEL,
               SWITCHOVER_STATUS, DATAGUARD_BROKER, LOG_MODE, OPEN_MODE,
-              GUARD_STATUS
+              GUARD_STATUS, FORCE_LOGGING, FLASHBACK_ON
        FROM V$DATABASE`
     );
     const db = dbInfo[0] || {};
@@ -4592,6 +5024,8 @@ app.get('/api/oracle/dataguard', async (req, res) => {
       switchoverStatus: db.SWITCHOVER_STATUS  || '—',
       brokerEnabled:    db.DATAGUARD_BROKER   || '—',
       logMode:          db.LOG_MODE           || '—',
+      forceLogging:     db.FORCE_LOGGING      || null,
+      flashbackOn:      db.FLASHBACK_ON       || null,
       openMode:         db.OPEN_MODE          || '—',
       guardStatus:      db.GUARD_STATUS       || '—',
       dbUniqueName:     db.DB_UNIQUE_NAME     || '—',
@@ -4895,6 +5329,91 @@ app.post('/api/oracle/dataguard/standby-ssh', (req, res) => {
     });
 });
 
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// RAC panel — "current" values instead of "since instance startup"
+//
+// GV$SYSSTAT / GV$SYSTEM_EVENT / GV$ENQUEUE_STATISTICS / GV$SQLSTATS / GV$CR_BLOCK_SERVER are CUMULATIVE counters
+// (they start at 0 when the instance starts). The panel therefore takes a SAMPLE of those counters on every refresh,
+// keeps the last few samples per database+container (in memory) and shows  value(now) - value(earlier sample).
+// The response carries  window: { ready, seconds, ... }  so the screen can say exactly which period the numbers cover.
+//
+// Safety rules (production): an instance whose STARTUP_TIME changed, or a counter that went DOWN (restart, cursor aged
+// out of the shared pool, stat reset) gives NO number (null) for that row - never a wrong one.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+const _racSamples = new Map();                       // scopeKey -> { samples: [sample], touched }
+const RAC_MIN_WINDOW_MS = 20000;                     // preferred minimum length of the measured period
+const RAC_WARM_MS       = 5000;                      // first call for a database: wait this long to get a real period
+const RAC_MAX_AGE_MS    = 5 * 60000;                 // never compare with a sample older than this ("current" must stay current)
+const RAC_SPACING_MS    = 10000;                     // store at most one sample per 10 s (several browsers may call)
+const RAC_KEEP          = 8;
+const RAC_SQL_CAP       = 10000;                     // rows of GV$SQLSTATS kept per sample
+const RAC_STATS = ['gc cr blocks received', 'gc current blocks received', 'gc cr blocks served', 'gc current blocks served',
+  'gcs messages sent', 'ges messages sent', 'user commits', 'user rollbacks', 'physical reads', 'physical writes',
+  'redo size', 'execute count', 'parse count (hard)'];
+const _racNum = v => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+const _racDelta = (cur, base) => (cur === null || base === null || cur === undefined || base === undefined || cur < base) ? null : cur - base;
+const _racRound = (v, d) => v === null || v === undefined ? null : Math.round(v * Math.pow(10, d)) / Math.pow(10, d);
+const _racSleep = ms => new Promise(r => setTimeout(r, ms));
+
+// one sample of every cumulative counter the panel needs (all queries in parallel; a failing one is reported, not hidden)
+async function _racCollect(isRAC) {
+  const t0 = Date.now(), errors = {};
+  const safe = (name, sql) => query(sql).catch(e => { errors[name] = e.message; return null; });
+  const names = RAC_STATS.map(n => `'${n}'`).join(',');
+  const [inst, stat, ev, gc, enq, sqls, tm] = await Promise.all([
+    safe('instance', isRAC
+      ? `SELECT INST_ID, ROUND((STARTUP_TIME - DATE '1970-01-01')*86400) AS STARTUP_EPOCH FROM GV$INSTANCE`
+      : `SELECT 1 AS INST_ID, ROUND((STARTUP_TIME - DATE '1970-01-01')*86400) AS STARTUP_EPOCH FROM V$INSTANCE`),
+    safe('sysstat', isRAC
+      ? `SELECT INST_ID, NAME, VALUE FROM GV$SYSSTAT WHERE NAME IN (${names})`
+      : `SELECT 1 AS INST_ID, NAME, VALUE FROM V$SYSSTAT WHERE NAME IN (${names})`),
+    isRAC ? safe('fusion', `SELECT INST_ID, EVENT, TOTAL_WAITS, TIME_WAITED_MICRO FROM GV$SYSTEM_EVENT WHERE WAIT_CLASS = 'Cluster' AND EVENT LIKE 'gc%'`) : Promise.resolve([]),
+    // GV$CR_BLOCK_SERVER documented columns (the old query used CR_BLOCK / CR_DISK_READ, which are not columns of this view)
+    isRAC ? safe('gcache', `SELECT INST_ID, CR_REQUESTS, CURRENT_REQUESTS, DISK_READ_RESULTS, FAIL_RESULTS, LIGHT_WORKS, FLUSHES FROM GV$CR_BLOCK_SERVER`) : Promise.resolve([]),
+    // one row per lock type (GV$ENQUEUE_STATISTICS has one row per type AND reason - they are added up here)
+    isRAC ? safe('enqueue', `SELECT INST_ID, EQ_TYPE, SUM(TOTAL_REQ#) AS REQS, SUM(SUCC_REQ#) AS SUCC, SUM(FAILED_REQ#) AS FAILED, SUM(CUM_WAIT_TIME) AS WAIT_MS
+                              FROM GV$ENQUEUE_STATISTICS WHERE EQ_TYPE IN ('TX','TM','RO','SQ','CF','CI','CU','TA') GROUP BY INST_ID, EQ_TYPE`) : Promise.resolve([]),
+    safe('topsql', `SELECT ${isRAC ? 'INST_ID' : '1 AS INST_ID'}, SQL_ID, BUFFER_GETS, EXECUTIONS, ELAPSED_TIME,
+                           (LAST_ACTIVE_TIME - DATE '1970-01-01')*86400 AS LAT,
+                           (SYSDATE - DATE '1970-01-01')*86400 AS DBNOW
+                    FROM ${isRAC ? 'GV$SQLSTATS' : 'V$SQLSTATS'} WHERE BUFFER_GETS > 0
+                    ORDER BY BUFFER_GETS DESC FETCH FIRST ${RAC_SQL_CAP} ROWS ONLY`),
+    // DB time comes from the TIME MODEL (documented in MICROseconds). V$SYSSTAT 'DB time' is in centiseconds - mixing the two gives a 10 000x error.
+    safe('timemodel', isRAC ? `SELECT INST_ID, VALUE FROM GV$SYS_TIME_MODEL WHERE STAT_NAME = 'DB time'` : `SELECT 1 AS INST_ID, VALUE FROM V$SYS_TIME_MODEL WHERE STAT_NAME = 'DB time'`),
+  ]);
+  const t1 = Date.now();
+  const s = { t: Math.round((t0 + t1) / 2), errors, startup: new Map(), stat: new Map(), ev: new Map(), gc: new Map(), enq: new Map(), sql: new Map(), dbNow: null };
+  for (const r of inst || []) s.startup.set(String(r.INST_ID), _racNum(r.STARTUP_EPOCH));
+  for (const r of stat || []) s.stat.set(r.INST_ID + '|' + r.NAME, _racNum(r.VALUE));
+  for (const r of tm || []) s.stat.set(r.INST_ID + '|DB time', _racNum(r.VALUE));
+  for (const r of ev || []) s.ev.set(r.INST_ID + '|' + r.EVENT, { w: _racNum(r.TOTAL_WAITS), t: _racNum(r.TIME_WAITED_MICRO) });
+  for (const r of gc || []) {
+    for (const [k, label] of [['CR_REQUESTS', 'CR Block Requests'], ['CURRENT_REQUESTS', 'Current Block Requests'], ['DISK_READ_RESULTS', 'CR Served after Disk Read'],
+      ['FAIL_RESULTS', 'CR Request Failures'], ['LIGHT_WORKS', 'Light Works'], ['FLUSHES', 'Log Flushes (CR serve)']]) s.gc.set(r.INST_ID + '|' + label, _racNum(r[k]));
+  }
+  for (const r of enq || []) s.enq.set(r.INST_ID + '|' + r.EQ_TYPE, { req: _racNum(r.REQS), succ: _racNum(r.SUCC), fail: _racNum(r.FAILED), wait: _racNum(r.WAIT_MS) });
+  for (const r of sqls || []) { s.sql.set(r.INST_ID + '|' + r.SQL_ID, { g: _racNum(r.BUFFER_GETS), e: _racNum(r.EXECUTIONS), el: _racNum(r.ELAPSED_TIME), lat: _racNum(r.LAT) }); if (s.dbNow === null) s.dbNow = _racNum(r.DBNOW); }
+  return s;
+}
+function _racPickBase(scope, now) {
+  const e = _racSamples.get(scope); if (!e) return null;
+  e.samples = e.samples.filter(x => now - x.t <= RAC_MAX_AGE_MS);
+  const old = e.samples.filter(x => now - x.t >= RAC_MIN_WINDOW_MS);
+  if (old.length) return old[old.length - 1];                         // newest sample that is at least 20 s old
+  const some = e.samples.filter(x => now - x.t >= RAC_WARM_MS - 500);
+  return some.length ? some[0] : null;                                // else the oldest one that is at least ~5 s old
+}
+function _racStore(scope, s) {
+  let e = _racSamples.get(scope); if (!e) { e = { samples: [], touched: 0 }; _racSamples.set(scope, e); }
+  e.touched = Date.now();
+  const last = e.samples[e.samples.length - 1];
+  if (!last || s.t - last.t >= RAC_SPACING_MS) e.samples.push(s);
+  while (e.samples.length > RAC_KEEP) e.samples.shift();
+  for (const [k, v] of _racSamples) if (Date.now() - v.touched > 15 * 60000) _racSamples.delete(k);   // forget databases nobody looks at
+}
+// per-instance restart guard: true = this instance restarted between the two samples (its counters are not comparable)
+const _racRestarted = (cur, base, inst) => { const a = cur.startup.get(String(inst)), b = base.startup.get(String(inst)); return a === null || b === null || a === undefined || b === undefined || a !== b; };
+
 app.get('/api/oracle/rac', async (req, res) => {
   try {
     // ── Detect RAC vs single-instance ───────────────────────────────────
@@ -4922,11 +5441,13 @@ app.get('/api/oracle/rac', async (req, res) => {
                 i.ACTIVE_STATE,
                 i.VERSION,
                 (SELECT COUNT(*) FROM GV$SESSION s
-                 WHERE s.INST_ID=i.INST_ID AND s.TYPE='USER' AND s.STATUS='ACTIVE') AS ACTIVE_SESSIONS,
+                 WHERE s.INST_ID=i.INST_ID AND s.TYPE='USER' AND s.STATUS='ACTIVE'
+                   AND NOT (s.INST_ID = TO_NUMBER(SYS_CONTEXT('USERENV','INSTANCE'))
+                            AND s.SID = TO_NUMBER(SYS_CONTEXT('USERENV','SID')))) AS ACTIVE_SESSIONS,
                 (SELECT COUNT(*) FROM GV$SESSION s
                  WHERE s.INST_ID=i.INST_ID AND s.TYPE='USER') AS TOTAL_SESSIONS,
-                ROUND((SELECT VALUE FROM GV$SYSSTAT s
-                       WHERE s.INST_ID=i.INST_ID AND s.NAME='DB time')/1e6/60,1) AS DB_TIME_MIN
+                ROUND((SELECT VALUE FROM GV$SYS_TIME_MODEL s
+                       WHERE s.INST_ID=i.INST_ID AND s.STAT_NAME='DB time')/1e6/60,1) AS DB_TIME_MIN
          FROM GV$INSTANCE i
          ORDER BY i.INST_ID`
       );
@@ -4942,91 +5463,93 @@ app.get('/api/oracle/rac', async (req, res) => {
                 (SELECT COUNT(*) FROM V$SESSION
                  WHERE TYPE='USER' AND STATUS='ACTIVE')            AS ACTIVE_SESSIONS,
                 (SELECT COUNT(*) FROM V$SESSION WHERE TYPE='USER') AS TOTAL_SESSIONS,
-                ROUND((SELECT VALUE FROM V$SYSSTAT
-                       WHERE NAME='DB time')/1e6/60,1)             AS DB_TIME_MIN
+                ROUND((SELECT VALUE FROM V$SYS_TIME_MODEL
+                       WHERE STAT_NAME='DB time')/1e6/60,1)        AS DB_TIME_MIN
          FROM V$INSTANCE`
       ).catch(() => []);
     }
 
-    // ── Cache Fusion (gc events) ─────────────────────────────────────
-    let fusion = [];
-    if (isRAC) {
-      try {
-        fusion = await query(
-          `SELECT INST_ID, EVENT,
-                  TOTAL_WAITS,
-                  ROUND(TIME_WAITED_MICRO/1e6,2)                        AS TIME_WAITED_S,
-                  ROUND(TIME_WAITED_MICRO/NULLIF(TOTAL_WAITS,0)/1000,2) AS AVG_WAIT_MS
-           FROM GV$SYSTEM_EVENT
-           WHERE EVENT LIKE 'gc%' AND TOTAL_WAITS > 0
-           ORDER BY TIME_WAITED_MICRO DESC
-           FETCH FIRST 20 ROWS ONLY`
-        ).catch(() => []);
-      } catch(_) { fusion = []; }
+    // ═══ CURRENT values: sample the cumulative counters now and compare with the earlier sample of this database ═══
+    const _scope = scopeKey();
+    let cur = await _racCollect(isRAC);
+    let base = _racPickBase(_scope, cur.t);
+    if (!base) {                                    // first look at this database: take the baseline, wait a few seconds, measure again
+      _racStore(_scope, cur);
+      await _racSleep(RAC_WARM_MS);
+      base = cur; cur = await _racCollect(isRAC);
+    }
+    _racStore(_scope, cur);
+    const winMs  = cur.t - base.t;
+    const winSec = Math.max(1, winMs / 1000);
+    const win = { ready: winMs >= 1000, seconds: Math.round(winSec), from: base.t, to: cur.t, errors: cur.errors };
+    const dStat = (inst, name) => _racRestarted(cur, base, inst) ? null : _racDelta(cur.stat.get(inst + '|' + name) ?? null, base.stat.get(inst + '|' + name) ?? null);
+
+    // ── Instances: DB time in the window (+ Average Active Sessions); the since-startup figure is kept as DB_TIME_CUM_MIN ──
+    for (const r of instances) {
+      const dt = dStat(r.INST_ID, 'DB time');
+      r.DB_TIME_CUM_MIN = r.DB_TIME_MIN;
+      r.DB_TIME_MIN = dt === null ? null : _racRound(dt / 1e6 / 60, 2);
+      r.AAS         = dt === null ? null : _racRound(dt / 1e6 / winSec, 2);
     }
 
-    // ── Interconnect Traffic stats ───────────────────────────────────
-    let traffic = [];
-    try {
-      const statNames = isRAC
-        ? `'gc cr blocks received','gc current blocks received','gc cr blocks served',
-           'gc current blocks served','gcs messages sent','ges messages sent'`
-        : `'DB time','user commits','user rollbacks','physical reads','physical writes',
-           'redo size','execute count','parse count (hard)'`;
+    // ── Cache Fusion (gc events, Cluster wait class) — waits in the window ──
+    let fusion = [], fusionSummary = { TOTAL_WAITS: 0, TIME_WAITED_S: 0, AVG_WAIT_MS: 0, WAITS_PER_SEC: 0 };
+    if (isRAC) {
+      const all = [];
+      for (const [k, c] of cur.ev) {
+        const [inst, ...ev] = k.split('|'), b = base.ev.get(k);
+        if (_racRestarted(cur, base, inst) || !b) continue;
+        const dw = _racDelta(c.w, b.w), dtm = _racDelta(c.t, b.t);
+        if (dw === null || dtm === null || dw <= 0) continue;
+        all.push({ INST_ID: Number(inst), EVENT: ev.join('|'), TOTAL_WAITS: dw, WAITS_PER_SEC: _racRound(dw / winSec, 2), TIME_WAITED_S: _racRound(dtm / 1e6, 3), AVG_WAIT_MS: _racRound(dtm / dw / 1000, 2), _t: dtm });
+      }
+      all.sort((a, b) => b._t - a._t);
+      const sw = all.reduce((a, r) => a + r.TOTAL_WAITS, 0), st = all.reduce((a, r) => a + r._t, 0);
+      fusionSummary = { TOTAL_WAITS: sw, TIME_WAITED_S: _racRound(st / 1e6, 3), AVG_WAIT_MS: sw ? _racRound(st / sw / 1000, 2) : 0, WAITS_PER_SEC: _racRound(sw / winSec, 2) };
+      fusion = all.slice(0, 20).map(({ _t, ...r }) => r);
+    }
 
-      traffic = await query(
-        isRAC
-          ? `SELECT INST_ID, NAME AS STAT_NAME, VALUE
-             FROM GV$SYSSTAT
-             WHERE NAME IN (${statNames})
-             ORDER BY INST_ID, NAME`
-          : `SELECT 1 AS INST_ID, NAME AS STAT_NAME, VALUE
-             FROM V$SYSSTAT
-             WHERE NAME IN (${statNames})
-             ORDER BY NAME`
-      ).catch(() => []);
-    } catch(_) { traffic = []; }
+    // ── Interconnect Traffic + Throughput — change in the window and per second ──
+    const statRows = names => {
+      const out = [];
+      for (const k of [...cur.stat.keys()].sort()) {
+        const [inst, ...nm] = k.split('|'), name = nm.join('|');
+        if (!names.includes(name)) continue;
+        const d = dStat(inst, name);
+        out.push({ INST_ID: Number(inst), STAT_NAME: name, VALUE: d, PER_SEC: d === null ? null : _racRound(d / winSec, 2), CUM_VALUE: cur.stat.get(k) });
+      }
+      return out.sort((a, b) => a.INST_ID - b.INST_ID || a.STAT_NAME.localeCompare(b.STAT_NAME));
+    };
+    const traffic    = statRows(isRAC ? ['gc cr blocks received', 'gc current blocks received', 'gc cr blocks served', 'gc current blocks served', 'gcs messages sent', 'ges messages sent']
+                                      : ['DB time', 'user commits', 'user rollbacks', 'physical reads', 'physical writes', 'redo size', 'execute count', 'parse count (hard)']);
+    const throughput = statRows(['user commits', 'user rollbacks', 'physical reads', 'physical writes', 'redo size']);
 
-    // ── Global Cache Statistics (RAC only) ───────────────────────────
+    // ── Global Cache Statistics (CR block server) — change in the window ──
     let gcache = [];
     if (isRAC) {
-      try {
-        const crRows = await query(
-          `SELECT INST_ID,
-                  'CR Blocks Served'    AS METRIC, CR_BLOCK AS VALUE FROM GV$CR_BLOCK_SERVER
-           UNION ALL
-           SELECT INST_ID,
-                  'CR Disk Read (ms)' AS METRIC, CR_DISK_READ FROM GV$CR_BLOCK_SERVER
-           UNION ALL
-           SELECT INST_ID,
-                  'Current Blocks Served' AS METRIC, CURRENT_BLOCK FROM GV$CURRENT_BLOCK_SERVER
-           ORDER BY INST_ID, METRIC`
-        ).catch(() => []);
-        gcache = crRows;
-      } catch(_) { gcache = []; }
+      for (const [k, v] of cur.gc) {
+        const [inst, metric] = k.split('|');
+        const d = _racRestarted(cur, base, inst) ? null : _racDelta(v, base.gc.get(k) ?? null);
+        gcache.push({ INST_ID: Number(inst), METRIC: metric, VALUE: d, PER_SEC: d === null ? null : _racRound(d / winSec, 2) });
+      }
+      gcache.sort((a, b) => a.INST_ID - b.INST_ID || a.METRIC.localeCompare(b.METRIC));
     }
 
-    // ── SCN Health ───────────────────────────────────────────────────
+    // ── SCN & redo health (SCN is a live value; log switches are counted over the last hour) ──
     let scnHealth = [];
     try {
       scnHealth = await query(
         isRAC
-          ? `SELECT i.INST_ID,
-                    'Current SCN'       AS METRIC,
-                    TO_CHAR(d.CURRENT_SCN) AS VALUE
+          ? `SELECT i.INST_ID, 'Current SCN' AS METRIC, TO_CHAR(d.CURRENT_SCN) AS VALUE
              FROM GV$DATABASE d, GV$INSTANCE i WHERE d.INST_ID(+) = i.INST_ID
              UNION ALL
-             SELECT i.INST_ID,
-                    'Log Switch Count'  AS METRIC,
-                    TO_CHAR(COUNT(*))   AS VALUE
-             FROM GV$LOG l, GV$INSTANCE i
-             WHERE l.INST_ID(+) = i.INST_ID
+             SELECT i.INST_ID, 'Log Switches (last 1 h)' AS METRIC, TO_CHAR(COUNT(h.THREAD#)) AS VALUE
+             FROM GV$INSTANCE i LEFT JOIN V$LOG_HISTORY h ON h.THREAD# = i.THREAD# AND h.FIRST_TIME > SYSDATE - 1/24
              GROUP BY i.INST_ID
              ORDER BY INST_ID, METRIC`
-          : `SELECT 1                    AS INST_ID,
-                    'Current SCN'        AS METRIC,
-                    TO_CHAR(CURRENT_SCN) AS VALUE
-             FROM V$DATABASE
+          : `SELECT 1 AS INST_ID, 'Current SCN' AS METRIC, TO_CHAR(CURRENT_SCN) AS VALUE FROM V$DATABASE
+             UNION ALL
+             SELECT 1, 'Log Switches (last 1 h)', TO_CHAR(COUNT(*)) FROM V$LOG_HISTORY WHERE FIRST_TIME > SYSDATE - 1/24
              UNION ALL
              SELECT 1, 'Online Redo Groups', TO_CHAR(COUNT(*)) FROM V$LOG
              UNION ALL
@@ -5037,67 +5560,74 @@ app.get('/api/oracle/rac', async (req, res) => {
       ).catch(() => []);
     } catch(_) { scnHealth = []; }
 
-    // ── Top SQL by Buffer Gets ───────────────────────────────────────
+    // ── Top SQL by buffer gets IN THE WINDOW (GV$SQLSTATS, one row per SQL_ID and instance) ──
+    // A SQL that was not in the earlier sample counts only if it was loaded after that sample (otherwise its whole history would be shown).
     let topSql = [];
     try {
-      topSql = await query(
-        `SELECT ${isRAC ? 'INST_ID,' : '1 AS INST_ID,'}
-                SQL_ID,
-                SUBSTR(SQL_TEXT, 1, 120) AS SQL_TEXT,
-                BUFFER_GETS,
-                EXECUTIONS,
-                ROUND(ELAPSED_TIME/1e6, 2) AS ELAPSED_S
-         FROM ${isRAC ? 'GV$SQL' : 'V$SQL'}
-         WHERE EXECUTIONS > 0 AND BUFFER_GETS > 1000
-         ORDER BY BUFFER_GETS DESC
-         FETCH FIRST 10 ROWS ONLY`
-      ).catch(() => []);
+      const cand = [];
+      // SQL_IDs that were not in the earlier sample but were active since it: their first-load time decides whether the whole value is "new"
+      const unseen = [];
+      for (const [k, c] of cur.sql) if (!base.sql.has(k) && c.lat !== null && base.dbNow !== null && c.lat >= base.dbNow - 2 && !_racRestarted(cur, base, k.split('|')[0])) unseen.push({ k, id: k.split('|')[1], g: c.g });
+      unseen.sort((a, b) => b.g - a.g);
+      const newKeys = new Set();
+      const uids = [...new Set(unseen.slice(0, 400).map(u => u.id))].filter(x => /^[a-z0-9]{13}$/i.test(x));
+      for (let i = 0; i < uids.length; i += 100) {
+        const rows = await query(`SELECT ${isRAC ? 'INST_ID' : '1 AS INST_ID'}, SQL_ID, (TO_DATE(FIRST_LOAD_TIME,'YYYY-MM-DD/HH24:MI:SS') - DATE '1970-01-01')*86400 AS FLT
+                                  FROM ${isRAC ? 'GV$SQLAREA' : 'V$SQLAREA'} WHERE SQL_ID IN (${uids.slice(i, i + 100).map(x => `'${x}'`).join(',')})`).catch(() => []);
+        for (const r of rows) if (_racNum(r.FLT) !== null && _racNum(r.FLT) >= base.dbNow - 2) newKeys.add(r.INST_ID + '|' + r.SQL_ID);
+      }
+      for (const [k, c] of cur.sql) {
+        const [inst] = k.split('|'), b = base.sql.get(k);
+        if (_racRestarted(cur, base, inst)) continue;
+        let dg, de, del;
+        if (b) { dg = _racDelta(c.g, b.g); de = _racDelta(c.e, b.e); del = _racDelta(c.el, b.el); }
+        else if (newKeys.has(k)) { dg = c.g; de = c.e; del = c.el; }
+        else continue;
+        if (dg === null || de === null || del === null || dg <= 0) continue;
+        cand.push({ INST_ID: Number(inst), SQL_ID: k.split('|')[1], BUFFER_GETS: dg, EXECUTIONS: de, ELAPSED_S: _racRound(del / 1e6, 2), GETS_PER_SEC: _racRound(dg / winSec, 1) });
+      }
+      cand.sort((a, b) => b.BUFFER_GETS - a.BUFFER_GETS);
+      topSql = cand.slice(0, 10);
+      const ids = [...new Set(topSql.map(r => r.SQL_ID))].filter(x => /^[a-z0-9]{13}$/i.test(x));
+      if (ids.length) {
+        const txt = await query(`SELECT SQL_ID, SUBSTR(MAX(SQL_TEXT),1,120) AS SQL_TEXT FROM ${isRAC ? 'GV$SQLSTATS' : 'V$SQLSTATS'} WHERE SQL_ID IN (${ids.map(x => `'${x}'`).join(',')}) GROUP BY SQL_ID`).catch(() => []);
+        const m = new Map(txt.map(r => [r.SQL_ID, r.SQL_TEXT]));
+        for (const r of topSql) r.SQL_TEXT = m.get(r.SQL_ID) || '';
+      }
     } catch(_) { topSql = []; }
 
-    // ── Global Enqueue / DLM Locks (RAC only) ────────────────────────
+    // ── Global Enqueue / DLM locks — requests, failures and wait time in the window ──
     let dlmLocks = [];
     if (isRAC) {
-      try {
-        dlmLocks = await query(
-          `SELECT INST_ID,
-                  EQ_TYPE,
-                  TOTAL_REQ# AS REQUESTS,
-                  ROUND(SUCC_REQ#/NULLIF(TOTAL_REQ#,0)*100,1) AS SUCCESS_PCT,
-                  FAILED_REQ#                                  AS FAILED_REQ,
-                  ROUND(CUM_WAIT_TIME/1e3,2)                   AS WAIT_TIME_S
-           FROM GV$ENQUEUE_STATISTICS
-           WHERE TOTAL_REQ# > 0 AND EQ_TYPE IN ('TX','TM','RO','SQ','CF','CI','CU','TA')
-           ORDER BY WAIT_TIME_S DESC
-           FETCH FIRST 15 ROWS ONLY`
-        ).catch(() => []);
-      } catch(_) { dlmLocks = []; }
+      for (const [k, c] of cur.enq) {
+        const [inst, type] = k.split('|'), b = base.enq.get(k);
+        if (_racRestarted(cur, base, inst) || !b) continue;
+        const req = _racDelta(c.req, b.req), succ = _racDelta(c.succ, b.succ), fail = _racDelta(c.fail, b.fail), wait = _racDelta(c.wait, b.wait);
+        if (req === null || req <= 0) continue;
+        dlmLocks.push({ INST_ID: Number(inst), EQ_TYPE: type, REQUESTS: req, SUCCESS_PCT: succ === null ? null : _racRound(succ / req * 100, 1), FAILED_REQ: fail, WAIT_TIME_S: wait === null ? null : _racRound(wait / 1000, 2) });
+      }
+      dlmLocks.sort((a, b) => (b.WAIT_TIME_S || 0) - (a.WAIT_TIME_S || 0) || b.REQUESTS - a.REQUESTS);
+      dlmLocks = dlmLocks.slice(0, 15);
     }
-
-    // ── Per-instance throughput (commits, reads, writes) ─────────────
-    let throughput = [];
-    try {
-      const tpStats = `'user commits','user rollbacks','physical reads','physical writes','redo size'`;
-      throughput = await query(
-        isRAC
-          ? `SELECT INST_ID, NAME AS STAT_NAME, VALUE FROM GV$SYSSTAT WHERE NAME IN (${tpStats}) ORDER BY INST_ID, NAME`
-          : `SELECT 1 AS INST_ID, NAME AS STAT_NAME, VALUE FROM V$SYSSTAT WHERE NAME IN (${tpStats}) ORDER BY NAME`
-      ).catch(() => []);
-    } catch(_) { throughput = []; }
-
     // ── Wait class summary ───────────────────────────────────────────
-    let waitSummary = [];
+    // STATE='WAITING' = session is really waiting right now (a session on CPU keeps a stale
+    // WAIT_CLASS from its last wait). The monitoring session itself is excluded.
+    let waitSummary = [], activeWaitSessions = 0;
     try {
+      const notMe = isRAC
+        ? `AND NOT (INST_ID = TO_NUMBER(SYS_CONTEXT('USERENV','INSTANCE')) AND SID = TO_NUMBER(SYS_CONTEXT('USERENV','SID')))`
+        : `AND SID <> TO_NUMBER(SYS_CONTEXT('USERENV','SID'))`;
       waitSummary = await query(
         `SELECT ${isRAC ? 'INST_ID,' : '1 AS INST_ID,'}
                 WAIT_CLASS,
                 COUNT(*)                             AS SESSIONS,
                 ROUND(AVG(SECONDS_IN_WAIT),1)        AS AVG_WAIT_S
          FROM ${isRAC ? 'GV$SESSION' : 'V$SESSION'}
-         WHERE TYPE='USER' AND STATUS='ACTIVE' AND WAIT_CLASS != 'Idle'
+         WHERE TYPE='USER' AND STATUS='ACTIVE' AND STATE='WAITING' AND WAIT_CLASS != 'Idle' ${notMe}
          GROUP BY ${isRAC ? 'INST_ID,' : ''} WAIT_CLASS
-         ORDER BY SESSIONS DESC
-         FETCH FIRST 15 ROWS ONLY`
+         ORDER BY SESSIONS DESC`
       ).catch(() => []);
+      activeWaitSessions = waitSummary.reduce((a, r) => a + (Number(r.SESSIONS) || 0), 0);
     } catch(_) { waitSummary = []; }
 
     // ── ASM Disk Group Capacity ──────────────────────────────────────
@@ -5151,8 +5681,11 @@ app.get('/api/oracle/rac', async (req, res) => {
     res.json({
       isRAC,
       clusterName,
+      window: win,
       instances,
       fusion,
+      fusionSummary,
+      activeWaitSessions,
       traffic,
       gcache,
       scnHealth,
@@ -5165,7 +5698,7 @@ app.get('/api/oracle/rac', async (req, res) => {
       services,
       servicesError,
       interconnects,
-      nodeCount: instances.length,
+      nodeCount: instances.filter(i => (i.STATUS||'').toUpperCase() === 'OPEN').length || instances.length,
     });
 
   } catch(e) { res.status(500).json({ error: e.message }); }
@@ -5997,7 +6530,13 @@ Object.entries(STREAMLIT_APPS).forEach(([key, cfg]) => {
   const proxy = createProxyMiddleware({
     target:       targetUrl,
     changeOrigin: true,
-    ws:           true,
+    // FIX (interactive SSH terminal): was `ws: true`.  With ws:true, http-proxy-middleware
+    // subscribes its OWN 'upgrade' listener on the HTTP server the first time a Streamlit page
+    // is opened, and that listener has no path filter - so it grabs EVERY WebSocket upgrade,
+    // including /api/os/ssh-pty, and forwards it to Streamlit.  Result: the interactive
+    // terminal dies with close code 1006 (REST/Batch SSH keeps working because it is plain HTTP).
+    // Upgrades for Streamlit are routed explicitly by _attachStreamlitWsProxy() below.
+    ws:           false,
 
     on: {
       proxyReq: (proxyReq, req) => {
@@ -6232,18 +6771,22 @@ function _buildSmtpConfig(emailUser) {
   const secure = process.env.SMTP_SECURE === 'true' ? true : (port === 465);
   console.log(`[email] SMTP provider detected: ${auto.label} → ${host}:${port} (secure=${secure})`);
 
-  const auth = { user: emailUser, pass: process.env.SMTP_PASS || '' };
+  // No password + SMTP_HOST set = internal mail relay that accepts mail without a login (common in company networks).
+  const auth = process.env.SMTP_PASS ? { user: emailUser, pass: process.env.SMTP_PASS } : undefined;
   const tls  = { rejectUnauthorized: false };
 
   // Build candidate list — try all host/port combos in order.
   // CRITICAL FIX: port 465 MUST use secure:true (implicit SSL), 587 uses secure:false (STARTTLS)
   let candidates;
   if (process.env.SMTP_HOST) {
-    candidates = [
+    candidates = [];
+    // FIX: SMTP_PORT / SMTP_SECURE from .env used to be ignored here - only 587/465/25 were ever tried.
+    if (process.env.SMTP_PORT) candidates.push({ host, port, secure, auth, tls });
+    candidates.push(
       { host, port: 587, secure: false, auth, tls },  // STARTTLS
       { host, port: 465, secure: true,  auth, tls },  // SSL — secure MUST be true for 465
       { host, port: 25,  secure: false, auth, tls },  // plain
-    ];
+    );
   } else {
     const hosts = [auto.host];
     if (auto.fallbackHost && auto.fallbackHost !== auto.host) hosts.push(auto.fallbackHost);
@@ -6255,53 +6798,83 @@ function _buildSmtpConfig(emailUser) {
     }
   }
 
+  // remove duplicates (same host:port) and drop an undefined auth so nodemailer does not try to log in
+  const seen = new Set();
+  candidates = candidates.filter(c => { const k = c.host + ':' + c.port; if (seen.has(k)) return false; seen.add(k); return true; })
+                         .map(c => { if (!c.auth) { const { auth: _a, ...rest } = c; return rest; } return c; });
   return { candidates, _label: auto.label, _isGmail: host === 'smtp.gmail.com' };
 }
 
-// ── Try sending — SMTP candidates first, Gmail HTTPS API as last resort ─────
-async function _sendWithFallback(cfg, mailOptions) {
-  const { candidates, _label, _isGmail } = cfg;
-  const smtpUser = process.env.SMTP_USER || '';
-  const smtpPass = process.env.SMTP_PASS || '';
-  let lastErr;
+// Quick TCP test: can THIS server open a connection to host:port at all? (answers in <= 4 s, tells WHY it cannot)
+function _tcpProbe(host, port, ms = 4000) {
+  return new Promise(resolve => {
+    const net = require('net'); let done = false;
+    const s = net.connect({ host, port });
+    const fin = (ok, why) => { if (done) return; done = true; try { s.destroy(); } catch (_) {} resolve({ ok, why }); };
+    s.setTimeout(ms);
+    s.on('connect', () => fin(true, 'open'));
+    s.on('timeout', () => fin(false, 'no reply (a firewall is dropping it)'));
+    s.on('error', e => fin(false, e.code === 'ENOTFOUND' ? 'host name not found (check SMTP_HOST)' : e.code === 'ECONNREFUSED' ? 'refused (nothing listens there)' : (e.code || e.message)));
+  });
+}
 
-  // 1. Try all SMTP candidates
-  for (const smtpCfg of candidates) {
+// ── Try sending: probe every host:port first (4 s), then send only through ports that really open ─────
+// FIX: this used to try every port one after the other with verify() + sendMail() (10 s + 10 s each).  With 3-6 candidates
+// that is more than the 60 s the Alert Agent waits, so it gave up with a generic "did not answer" and the real reason
+// (which port is blocked) never reached the screen.  The old Gmail-HTTPS fallback was removed: Gmail's REST API does not
+// accept an App Password (it needs OAuth), so it could never succeed.
+async function _sendWithFallback(cfg, mailOptions) {
+  const { candidates } = cfg;
+  const t0 = Date.now(), BUDGET = 40000;
+
+  const probes = await Promise.all(candidates.map(c => _tcpProbe(c.host, c.port)));
+  const open = candidates.filter((c, i) => probes[i].ok);
+  console.log('[email] reachability: ' + candidates.map((c, i) => `${c.host}:${c.port}=${probes[i].ok ? 'open' : probes[i].why}`).join(' | '));
+  if (!open.length) {
+    throw new Error('This server cannot reach the mail server - ' + candidates.map((c, i) => `${c.host}:${c.port} ${probes[i].why}`).join('; ') +
+                    '. Ask IT to allow outbound SMTP from this server, or set SMTP_HOST / SMTP_PORT in .env to your mail relay.');
+  }
+
+  let lastErr;
+  for (const smtpCfg of open) {
+    if (Date.now() - t0 > BUDGET) break;
+    let transporter;
     try {
-      console.log(`[email] Trying SMTP ${smtpCfg.host}:${smtpCfg.port} secure=${smtpCfg.secure} …`);
-      const transporter = _nodemailer.createTransport({ ...smtpCfg, connectionTimeout: 10000, greetingTimeout: 10000 });
-      await transporter.verify();
+      console.log(`[email] Trying SMTP ${smtpCfg.host}:${smtpCfg.port} secure=${smtpCfg.secure}${smtpCfg.auth ? '' : ' (no login)'} …`);
+      transporter = _nodemailer.createTransport({ ...smtpCfg, connectionTimeout: 8000, greetingTimeout: 8000, socketTimeout: 20000 });
       const info = await transporter.sendMail(mailOptions);
       console.log(`[email] ✓ Sent via SMTP ${smtpCfg.host}:${smtpCfg.port}`);
       return info;
-    } catch(err) {
+    } catch (err) {
       console.warn(`[email] ✗ SMTP ${smtpCfg.host}:${smtpCfg.port} — ${err.message}`);
       lastErr = err;
-      // Auth failure → no point trying other ports, credentials are wrong
-      if (err.message.includes('535') || err.message.includes('Invalid login') ||
-          err.message.includes('5.7.8') || err.message.includes('Username and Password')) {
-        console.error('[email] Auth failure — stopping SMTP attempts');
-        throw err;
+      // wrong user / password: other ports will say the same thing
+      if (/535|Invalid login|5\.7\.8|Username and Password|BadCredentials|AUTH/i.test(err.message)) {
+        console.error('[email] Login rejected - stopping SMTP attempts. For Gmail use a 16-character App Password (not the normal password).');
+        throw new Error('Mail server rejected the login (' + String(err.message).split('\n')[0].slice(0, 160) + '). Check SMTP_USER / SMTP_PASS in .env (Gmail needs an App Password).');
       }
+    } finally {
+      try { transporter && transporter.close(); } catch (_) {}
     }
   }
-
-  // 2. If Gmail and all SMTP ports blocked → try Gmail HTTPS REST API (port 443, never blocked)
-  if (_isGmail && smtpUser && smtpPass) {
-    console.log('[email] All SMTP ports blocked — trying Gmail HTTPS API (port 443) …');
-    try {
-      const info = await _sendViaGmailApi(smtpUser, smtpPass, mailOptions);
-      console.log('[email] ✓ Sent via Gmail HTTPS API');
-      return info;
-    } catch(apiErr) {
-      console.warn('[email] ✗ Gmail API also failed:', apiErr.message);
-      // Throw original SMTP error with note about firewall
-      throw new Error(`SMTP ports 587/465/25 are all blocked by your corporate firewall. Gmail API also failed: ${apiErr.message}. Solution: Ask your IT admin to allow outbound SMTP, or run this server outside the corporate network.`);
-    }
-  }
-
-  throw lastErr;
+  throw lastErr || new Error('Mail could not be sent through any open port within ' + Math.round(BUDGET / 1000) + ' s');
 }
+
+// ── GET /api/email/diagnose — shows which mail ports this SERVER can reach (open in the browser) ───────────
+app.get('/api/email/diagnose', async (_req, res) => {
+  try {
+    const smtpUser = process.env.SMTP_USER || '';
+    const cfg = _buildSmtpConfig(smtpUser || 'user@example.com');
+    const probes = await Promise.all(cfg.candidates.map(c => _tcpProbe(c.host, c.port)));
+    res.json({
+      smtpUser: smtpUser || '(not set)', smtpPassSet: !!process.env.SMTP_PASS, smtpHost: process.env.SMTP_HOST || '(auto)',
+      nodemailerLoaded: !!(_nodemailer && typeof _nodemailer.createTransport === 'function'),
+      results: cfg.candidates.map((c, i) => ({ host: c.host, port: c.port, secure: c.secure, reachable: probes[i].ok, detail: probes[i].why })),
+      verdict: probes.some(p => p.ok) ? 'At least one mail port is reachable from this server - use the Test e-mail button.'
+                                      : 'No mail port is reachable from this server. This is a network / firewall / SMTP_HOST problem, not a password problem.',
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 
 // ── GET /api/oracle/ddl ──────────────────────────────────────────────────────
 // DDL Generator: returns CREATE DDL for any schema object using DBMS_METADATA.
@@ -7064,8 +7637,17 @@ function _sshPoolGet(user, host, port, password, privateKey) {
       _sshPool.delete(key);
     });
 
-    const cfg = { host, port, username: user, readyTimeout: 20_000 };
-    if (privateKey) cfg.privateKey = privateKey; else cfg.password = password;
+    // keepaliveInterval: without it an idle pooled connection is silently dropped by NAT /
+    // firewalls; the next shell() then hangs forever (blank terminal, no error) because the
+    // dead TCP socket still looks "alive" locally.
+    const cfg = { host, port, username: user, readyTimeout: 20_000, keepaliveInterval: 15_000, keepaliveCountMax: 4 };
+    if (privateKey) cfg.privateKey = privateKey;
+    else {
+      cfg.password = password;
+      // Many hardened sshd/PAM setups only offer "keyboard-interactive" for passwords.
+      cfg.tryKeyboard = true;
+      conn.on('keyboard-interactive', (_name, _instr, _lang, prompts, finish) => finish((prompts || []).map(() => password)));
+    }
     try { conn.connect(cfg); } catch(e) { _sshPool.delete(key); reject(e); }
   });
 }
@@ -7084,6 +7666,15 @@ function _sshPoolRelease(key) {
     }, SSH_POOL_IDLE_MS);
   }
 }
+
+// GET /api/os/ssh-pty-check - quick diagnostic for the interactive terminal
+app.get('/api/os/ssh-pty-check', (_req, res) => {
+  let ws = false, ssh2 = false;
+  try { require.resolve('ws'); ws = true; } catch (_) {}
+  try { require.resolve('ssh2'); ssh2 = true; } catch (_) {}
+  res.json({ wsInstalled: ws, ssh2Installed: ssh2, ptyHandlerAttached: !!global.__sshPtyAttached,
+             hint: (!ws ? 'run: npm install ws  and restart server.js. ' : '') + (!ssh2 ? 'run: npm install ssh2  and restart server.js.' : '') });
+});
 
 // Expose pool stats for /api/os/ssh-pool-status (debug endpoint)
 app.get('/api/os/ssh-pool-status', (_req, res) => {
@@ -7291,10 +7882,10 @@ const _RAC_RX = {
 const _racQ = v => "'" + String(v).replace(/'/g, "'\\''") + "'";
 
 const _RAC_CHECKS = {
-  crs_check:     { secs: 30,  need: [],                    build: ()  => 'crsctl check crs' },
+  crs_check:     { secs: 30,  need: [], perNode: true,     build: ()  => 'crsctl check crs' },
   cluster_all:   { secs: 60,  need: [],                    build: ()  => 'crsctl check cluster -all' },
   crs_res:       { secs: 60,  need: [],                    build: ()  => 'crsctl stat res -t' },
-  init_res:      { secs: 60,  need: [],                    build: ()  => 'crsctl stat res -init -t' },
+  init_res:      { secs: 60,  need: [], perNode: true,     build: ()  => 'crsctl stat res -init -t' },
   votedisk:      { secs: 30,  need: [],                    build: ()  => 'crsctl query css votedisk' },
   // Chain: (1) crsctl check ctss  ->  (2) ora.ctssd init resource  ->  (3) cluvfy comp clocksync.
   // Grid 23ai rejects (1) ("'ctss' is an invalid argument") and has no ora.ctssd resource (CRS-2613), so (3) answers it.
@@ -7320,7 +7911,7 @@ const _RAC_CHECKS = {
   svc_status:    { secs: 30,  need: ['dbName'],            build: p   => `srvctl status service -d ${_racQ(p.dbName)}` },
   db_config:     { secs: 30,  need: ['dbName'],            build: p   => `srvctl config database -d ${_racQ(p.dbName)}` },
   // -n numeric, -m 5 max hops, -w 2 s per probe: bounded so an unreachable peer cannot hang for minutes.
-  traceroute:    { secs: 45,  need: ['iface', 'targetIp'], build: p   => `traceroute -n -m 5 -w 2 -i ${_racQ(p.iface)} ${_racQ(p.targetIp)}`,
+  traceroute:    { secs: 45,  need: ['iface', 'targetIp'], perNode: true, build: p   => `traceroute -n -m 5 -w 2 -i ${_racQ(p.iface)} ${_racQ(p.targetIp)}`,
                    // Binding to a device (-i / ping -I <iface>) needs root or CAP_NET_RAW on many kernels. When the OS says
                    // "Operation not permitted" we retry with the interface's own IPv4 address as the SOURCE address
                    // (no privilege needed). The tool falls back to ping when traceroute is not installed.
@@ -7446,6 +8037,7 @@ function _racClassify(id, stdout, stderr, code, params) {
     let hint = '';
     if (id === 'traceroute' && /not permitted|permission denied/i.test(all)) hint = ' — binding to an interface (-i) needs root/CAP_NET_RAW on this kernel';
     if (id === 'nodecon' && /PRKC-1044|PRKN-1035|SSH|equivalence/i.test(all)) hint = ' — check passwordless SSH between nodes for this user';
+    if (code === 255 && /permission denied|host key|connection (refused|timed out|closed)|could not resolve|no route to host|ssh:/i.test(all)) hint = ' — the per-node view needs passwordless SSH from the SSH host to this node ("Cluster stack on all nodes" still shows every node\'s daemons)';
     const firstErr = (err.split('\n').find(l => l.trim())
       || out.split('\n').find(l => !l.trim().startsWith('#') && /\.\.\.\s*FAILED|PRV[A-Z]-\d+/.test(l))
       || out.split('\n').find(l => !l.trim().startsWith('#') && /CRS-\d+|PRC[A-Z]-\d+/.test(l))
@@ -7583,6 +8175,115 @@ function _racHighlights(text) {
   return out;
 }
 
+// ── Per-node execution ────────────────────────────────────────────────────────
+// crsctl check crs, crsctl stat res -init and the interconnect traceroute only describe the node they
+// run on. For these the SSH host is used as a jump point: node names come from `olsnodes`, the local
+// node runs the command directly and every other node gets the same script through `ssh <node>`
+// (needs the grid owner's passwordless SSH equivalence, same as cluvfy). Traceroute is also run in the
+// reverse direction (each remote node -> this node's interconnect address).
+const _RAC_SSH_OPTS = '-o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=8 -o LogLevel=ERROR';
+const _RAC_NODE_RX = /^[A-Za-z0-9_.-]{1,63}$/;
+
+function _racInnerCmd(def, params) {
+  return _racPreamble(params.gridHome) + '\n' +
+    `T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 ${def.secs}"\n` +
+    (def.buildFull ? def.buildFull(params) : `$T ${def.build(params)}`);
+}
+
+async function _racRunOne(conn, def, check, params, node, label) {
+  const t = Date.now(), core = def.build(params);
+  const cmd = node ? `ssh ${_RAC_SSH_OPTS} ${node} ${_racQ(_racInnerCmd(def, params))}` : _racInnerCmd(def, params);
+  try {
+    const r = await _sshRunPooled({ ...conn, cmd, timeoutMs: (def.secs + (node ? 25 : 15)) * 1000 });
+    const gm = r.stdout.match(/@@GRID_HOME=(.*?)@@\n?/);
+    const stdout = r.stdout.replace(/@@GRID_HOME=.*?@@\n?/, '').replace(/\s+$/, '');
+    const v = _racClassify(check, stdout, r.stderr, r.code, params);
+    return { node: label, status: v.status, summary: v.summary, command: core, host: node || conn.host,
+             gridHome: gm ? gm[1] : '', stdout, stderr: r.stderr.replace(/\s+$/, ''), exitCode: r.code, elapsedMs: Date.now() - t };
+  } catch (e) {
+    return { node: label, status: 'fail', summary: (e.isTimeout ? 'Timed out: ' : 'SSH error: ') + e.message, command: core,
+             host: node || conn.host, gridHome: '', stdout: '', stderr: '', exitCode: -1, elapsedMs: Date.now() - t };
+  }
+}
+
+// Returns the JSON body for the response, or null when the node list cannot be discovered
+// (then the caller falls back to the normal single-node run).
+async function _racRunPerNode(conn, def, check, params) {
+  const t0 = Date.now();
+  let disc = _racPreamble(params.gridHome) + '\n' +
+    'echo "@@LOCAL=$(olsnodes -l 2>/dev/null | head -1)@@"\n' +
+    'echo "@@NODES=$(olsnodes 2>/dev/null | paste -sd, -)@@"\n';
+  if (check === 'traceroute') {
+    // params.targetIp = the interconnect IP (GV$CLUSTER_INTERCONNECTS) of the node we SSH into.
+    // Find: this node's address on the interface, and every other node's address on the same interface.
+    disc += `IFACE=${_racQ(params.iface)}; ENT=${_racQ(params.targetIp)}; PFX=$(echo "$ENT" | cut -d. -f1-2)\n` +
+            'CAND=$(ip -o -4 addr show dev "$IFACE" 2>/dev/null | tr -s " " | cut -d" " -f4 | cut -d/ -f1)\n' +
+            'if echo "$CAND" | grep -qx "$ENT"; then LIP="$ENT"; ISLOCAL=1; else ISLOCAL=0; LIP=$(echo "$CAND" | grep "^$PFX[.]" | head -1); [ -z "$LIP" ] && LIP=$(echo "$CAND" | head -1); fi\n' +
+            'echo "@@LOCALIP=$LIP@@"; echo "@@ISLOCAL=$ISLOCAL@@"\n' +
+            'LN=$(olsnodes -l 2>/dev/null | head -1)\n' +
+            'for N in $(olsnodes 2>/dev/null); do\n' +
+            '  [ "$N" = "$LN" ] && continue\n' +
+            '  case "$N" in *[!A-Za-z0-9_.-]*) continue;; esac\n' +
+            `  RC=$(ssh ${_RAC_SSH_OPTS} "$N" "ip -o -4 addr show dev $IFACE 2>/dev/null | tr -s ' ' | cut -d' ' -f4 | cut -d/ -f1" 2>/dev/null)\n` +
+            '  RIP=$(echo "$RC" | grep "^$PFX[.]" | head -1); [ -z "$RIP" ] && RIP=$(echo "$RC" | head -1)\n' +
+            '  echo "@@RIP=$N=$RIP@@"\n' +
+            'done\n';
+  }
+  const noNodes = msg => check === 'traceroute' ? {
+    check, command: def.build(params), host: conn.host, gridHome: '', status: 'warn', summary: msg,
+    perNode: [{ node: conn.host, status: 'warn', summary: msg, command: def.build(params), host: conn.host, gridHome: '', stdout: '', stderr: '', exitCode: -1, elapsedMs: 0 }],
+    stdout: '', stderr: '', exitCode: 0, elapsedMs: Date.now() - t0,
+  } : null;
+  let d;
+  try { d = await _sshRunPooled({ ...conn, cmd: disc, timeoutMs: 75000 }); } catch (_) { return noNodes('Could not discover the cluster nodes (olsnodes) over SSH'); }
+  const pick = re => { const m = d.stdout.match(re); return m ? m[1].trim() : ''; };
+  const local = pick(/@@LOCAL=(.*?)@@/);
+  const nodes = pick(/@@NODES=(.*?)@@/).split(',').map(x => x.trim()).filter(x => _RAC_NODE_RX.test(x));
+  if (!nodes.length) return noNodes('olsnodes returned no nodes — the interconnect route check needs Grid Infrastructure on the SSH host');
+  const localName = local && _RAC_NODE_RX.test(local) ? local : nodes[0];
+  const ordered = [localName, ...nodes.filter(n => n !== localName)];
+  const gridHomeFromDisc = pick(/@@GRID_HOME=(.*?)@@/);
+
+  const perNode = [];
+  if (check === 'traceroute') {
+    const lip = pick(/@@LOCALIP=(.*?)@@/), entIsLocal = pick(/@@ISLOCAL=(.*?)@@/) === '1';
+    const rips = {};
+    for (const m of d.stdout.matchAll(/@@RIP=([^=@]+)=(.*?)@@/g)) rips[m[1]] = m[2].trim();
+    const remotes = ordered.slice(1);
+    const note = !lip ? '' : entIsLocal ? '' : ` [note: ${params.targetIp} is not on ${params.iface} of ${localName}; used ${lip}]`;
+    if (!lip) {
+      perNode.push({ node: localName, status: 'warn', summary: `Could not read the IPv4 address of ${params.iface} on ${localName}`,
+                     command: def.build(params), host: conn.host, gridHome: '', stdout: '', stderr: '', exitCode: -1, elapsedMs: 0 });
+    } else if (!remotes.length) {
+      perNode.push({ node: localName, status: 'info', summary: 'Only one node in this cluster — nothing to trace',
+                     command: def.build(params), host: conn.host, gridHome: '', stdout: '', stderr: '', exitCode: 0, elapsedMs: 0 });
+    } else {
+      for (const r of remotes) {
+        const rip = rips[r];
+        if (!rip) {
+          perNode.push({ node: `${localName} ⇄ ${r}`, status: 'warn', summary: `Could not read the address of ${params.iface} on ${r} (passwordless SSH to ${r} needed)`,
+                         command: def.build(params), host: r, gridHome: '', stdout: '', stderr: '', exitCode: -1, elapsedMs: 0 });
+          continue;
+        }
+        const fwd = await _racRunOne(conn, def, check, { ...params, targetIp: rip }, null, `${localName} → ${r} (${rip})`);
+        const rev = await _racRunOne(conn, def, check, { ...params, targetIp: lip }, r, `${r} → ${localName} (${lip}) · reverse`);
+        perNode.push(fwd, rev);
+      }
+      if (perNode[0] && note) perNode[0].summary += note;
+    }
+  } else {
+    for (const n of ordered) perNode.push(await _racRunOne(conn, def, check, params, n === localName ? null : n, n === localName ? `${n} (local)` : n));
+  }
+  const worst = perNode.reduce((w, x) => (_RAC_RANK_SRV[x.status] ?? 0) > (_RAC_RANK_SRV[w] ?? 0) ? x.status : w, 'info');
+  return {
+    check, command: def.build(params), host: conn.host, gridHome: gridHomeFromDisc, perNode,
+    status: worst, summary: perNode.map(x => `${x.node}: ${x.summary}`).join(' · '),
+    stdout: perNode.map(x => `### ${x.node}\n${x.stdout}`).join('\n\n'), stderr: '', exitCode: worst === 'fail' ? 1 : 0,
+    elapsedMs: Date.now() - t0,
+  };
+}
+const _RAC_RANK_SRV = { info: 0, ok: 1, warn: 2, fail: 3 };
+
 app.post('/api/oracle/rac/cluster-check', async (req, res) => {
   const b = req.body || {};
   const def = Object.prototype.hasOwnProperty.call(_RAC_CHECKS, b.check) ? _RAC_CHECKS[b.check] : null;
@@ -7607,6 +8308,11 @@ app.post('/api/oracle/rac/cluster-check', async (req, res) => {
   const t0 = Date.now();
   console.log(`[rac/cluster-check] ${user}@${host}:${port} check=${b.check}`);
   try {
+    if (def.perNode && b.allNodes !== false) {
+      const multi = await _racRunPerNode({ user, host, port, password: b.password, privateKey: b.privateKey }, def, b.check, params);
+      if (multi) return res.json(multi);
+      // olsnodes unavailable / no node list -> fall through to the single-node run below
+    }
     const r = await _sshRunPooled({ user, host, port, password: b.password, privateKey: b.privateKey, cmd: fullCmd, timeoutMs: (def.secs + 15) * 1000 });
     const gm = r.stdout.match(/@@GRID_HOME=(.*?)@@\n?/);
     const gridHome = gm ? gm[1] : '';
@@ -9509,35 +10215,57 @@ function _attachSshPtyWs(server) {
 
   const wss = new WS.Server({ noServer: true });
 
+  global.__sshPtyAttached = true;
+
   server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url, 'http://localhost');
-    if (url.pathname !== '/api/os/ssh-pty') return; // let other handlers deal with it
+    let pathname = '';
+    try { pathname = new URL(req.url, 'http://localhost').pathname; } catch (_) { return; }
+    if (pathname !== '/api/os/ssh-pty') return; // let other handlers deal with it
+    socket.on('error', () => {});               // a reset socket must never become an uncaught exception
     wss.handleUpgrade(req, socket, head, (ws) => {
       wss.emit('connection', ws, req);
     });
   });
 
   wss.on('connection', (ws, req) => {
+    // An 'error' event with no listener THROWS and would take down the whole dashboard server.
+    ws.on('error', () => {});
+
+    let wsGone = false;
+    // Keep the socket alive through reverse proxies / load balancers that drop idle WebSockets
+    // (nginx default = 60 s) - otherwise an idle terminal dies with code 1006.
+    const _hb = setInterval(() => { if (ws.readyState === WS.OPEN) { try { ws.ping(); } catch (_) {} } }, 25000);
+    ws.on('close', () => { wsGone = true; clearInterval(_hb); });
+
+    // Send a readable error AND put it in the WebSocket close reason.  The browser terminal hides
+    // everything until it sees a shell prompt, so an error written only as text was never visible.
+    const fail = (msg) => {
+      try {
+        if (ws.readyState === WS.OPEN) {
+          ws.send('\r\n\x1b[31m' + msg + '\x1b[0m\r\n');
+          ws.close(1011, String(msg).replace(/[^\x20-\x7e]/g, ' ').slice(0, 100));
+        }
+      } catch (_) {}
+    };
+
     const url    = new URL(req.url, 'http://localhost');
     const host   = url.searchParams.get('host')     || '';
-    const port   = parseInt(url.searchParams.get('port') || '22', 10);
+    const port   = parseInt(url.searchParams.get('port') || '22', 10) || 22;
     const user   = url.searchParams.get('user')     || '';
     const pass   = url.searchParams.get('password') || '';
     const pk     = url.searchParams.get('privateKey') || '';
     const cwd    = url.searchParams.get('cwd')      || '';
-    const cols   = parseInt(url.searchParams.get('cols') || '220', 10);
-    const rows   = parseInt(url.searchParams.get('rows') || '50',  10);
+    const cols   = Math.min(500, Math.max(20, parseInt(url.searchParams.get('cols') || '220', 10) || 220));
+    const rows   = Math.min(200, Math.max(5,  parseInt(url.searchParams.get('rows') || '50',  10) || 50));
 
     if (!host || !user || (!pass && !pk)) {
-      ws.send('\r\n\x1b[31mSSH PTY: missing host, user, or credentials\x1b[0m\r\n');
-      ws.close();
+      fail('SSH PTY: missing host, user, or credentials');
       return;
     }
 
     const SSH2 = _getSsh2();
     if (!SSH2) {
-      ws.send('\r\n\x1b[31mssh2 package not installed. Run: npm install ssh2\x1b[0m\r\n');
-      ws.close();
+      fail('ssh2 package not installed. Run: npm install ssh2  and restart server.js');
       return;
     }
 
@@ -9548,6 +10276,13 @@ function _attachSshPtyWs(server) {
     // instantly (no second password prompt).  The pool evicts idle sessions after
     // 10 minutes of inactivity.
     const poolKey = _sshPoolKey(user, host, port);
+
+    // The pool ref must be released EXACTLY once.  It used to be released from stream 'close',
+    // ws 'close' AND ws 'error' - a double release drops refs to 0 while another tab/Batch
+    // command is still using the shared connection, and the idle timer then kills it.
+    let _poolHeld = false, _released = false;
+    const release = () => { if (_poolHeld && !_released) { _released = true; _sshPoolRelease(poolKey); } };
+    ws.on('close', release);
 
     // ── Stale-pooled-connection retry ─────────────────────────────────────────
     // The pool's "alive" check (_sshPoolGet) only inspects the local socket
@@ -9561,6 +10296,18 @@ function _attachSshPtyWs(server) {
     // while the interactive Terminal still failed with "disconnected (1006)".
     // Mirror the same evict-and-reconnect-once behaviour here.
     function _openShell(conn, isRetry) {
+      // If sshd never answers the shell/pty request (dead pooled TCP socket, firewall drop) the
+      // callback below never fires and the terminal just stays blank.  Give up after 20 s,
+      // evict the dead pooled connection and tell the user.
+      let _settled = false;
+      const _shellTimer = setTimeout(() => {
+        if (_settled) return;
+        _settled = true;
+        const _e = _sshPool.get(poolKey);
+        if (_e) { try { _e.conn.end(); } catch (_x) {} _sshPool.delete(poolKey); }
+        fail('Timed out opening a remote shell on ' + host + ' (no reply from sshd). Click Connect to retry.');
+      }, 20000);
+
       conn.shell(
         // PTY options: TERM must be set here for vi/sqlplus to render correctly.
         // DO NOT pass a second options object — { env: null } was here previously
@@ -9574,6 +10321,10 @@ function _attachSshPtyWs(server) {
         // environment; our init block sources .bash_profile on top of that.
         { term: 'xterm-256color', cols, rows },
         (err, stream) => {
+          clearTimeout(_shellTimer);
+          if (_settled) { if (stream) { try { stream.end(); } catch (_x) {} } return; }   // timeout already fired
+          _settled = true;
+          if (wsGone) { if (stream) { try { stream.end(); } catch (_x) {} } release(); return; }   // browser left while we were connecting
           if (err) {
             const isStale = /channel open failure|open failed/i.test(err.message);
             if (isStale && !isRetry) {
@@ -9582,21 +10333,13 @@ function _attachSshPtyWs(server) {
               _sshPool.delete(poolKey);
               _sshPoolGet(user, host, port, pass, pk)
                 .then(fresh => _openShell(fresh, true))
-                .catch(e2 => {
-                  if (ws.readyState === WS.OPEN) {
-                    ws.send(`\r\n\x1b[31mSSH connection failed: ${e2.message}\x1b[0m\r\n`);
-                    ws.close();
-                  }
-                });
+                .catch(e2 => fail('SSH connection failed: ' + e2.message));
               return;
             }
             // Evict broken pooled connection so next attempt creates a fresh SSH session
             const _badEntry = _sshPool.get(poolKey);
             if (_badEntry) { try { _badEntry.conn.end(); } catch(_e) {} _sshPool.delete(poolKey); }
-            if (ws.readyState === WS.OPEN) {
-              ws.send(`\r\n\x1b[31mSSH shell error: ${err.message}\x1b[0m\r\n`);
-              ws.close();
-            }
+            fail('SSH shell error: ' + err.message);
             return;
           }
 
@@ -9788,7 +10531,7 @@ function _attachSshPtyWs(server) {
               ws.send('\r\n\x1b[33m[SSH session closed]\x1b[0m\r\n');
               ws.close();
             }
-            _sshPoolRelease(poolKey);
+            release();
           });
 
           // ws → stream (browser keystrokes → server stdin)
@@ -9823,11 +10566,11 @@ function _attachSshPtyWs(server) {
 
           ws.on('close', () => {
             try { stream.end(); } catch (_) {}
-            _sshPoolRelease(poolKey);
+            release();
           });
           ws.on('error', () => {
             try { stream.end(); } catch (_) {}
-            _sshPoolRelease(poolKey);
+            release();
           });
         }
       );
@@ -9837,24 +10580,150 @@ function _attachSshPtyWs(server) {
       .then(conn => {
         // Mark as in-use; released when WS closes
         // (ref already incremented inside _sshPoolGet)
+        _poolHeld = true;
+        if (wsGone) { release(); return; }
         _openShell(conn, false);
       })
-      .catch(err => {
-        if (ws.readyState === WS.OPEN) {
-          ws.send(`\r\n\x1b[31mSSH connection failed: ${err.message}\x1b[0m\r\n`);
-          ws.close();
-        }
-      });
+      .catch(err => fail('SSH connection failed: ' + err.message));
   });
 
   console.log('✓ SSH PTY WebSocket handler attached at /api/os/ssh-pty');
 }
 
+// ── Alert Agent: lives in its OWN FILE  alert_agent.js  and runs on its OWN SERVER (nothing of it is loaded or run here) ─────
+
+// OS access for the Alert Agent: one read-only script over SSH with a KEY FILE (no passwords stored); the server's fingerprint must match the one saved after "Test"
+function _hostRun(h, script) {
+  if (h && h.local) {      // the agent runs on the database server itself: no SSH, just run the same read-only script here
+    return new Promise((resolve, reject) => {
+      if (process.platform === 'win32') {       // the agent runs on a Windows database server: the same read-only readings with PowerShell
+        const b64 = Buffer.from('$ProgressPreference=\'SilentlyContinue\'\n' + script, 'utf16le').toString('base64');
+        return require('child_process').execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64], { timeout: 60000, maxBuffer: 400000, windowsHide: true }, (err, stdout) => {
+          if (err && !stdout) return reject(new Error('Local PowerShell failed: ' + String(err.message).split('\n')[0]));
+          resolve({ out: String(stdout || ''), fp: '' });
+        });
+      }
+      require('child_process').execFile('/bin/sh', ['-c', script], { timeout: 60000, maxBuffer: 400000, env: Object.assign({}, process.env, { LC_ALL: 'C' }) }, (err, stdout) => {
+        if (err && !stdout) return reject(new Error('Local command failed: ' + String(err.message).split('\n')[0]));
+        resolve({ out: String(stdout || ''), fp: '' });
+      });
+    });
+  }
+  return new Promise((resolve, reject) => {
+    const SSH2 = _getSsh2(); if (!SSH2) return reject(new Error('ssh2 package not installed. Run: npm install ssh2'));
+    let key; if (h.keyFile) { try { key = fs.readFileSync(h.keyFile); } catch (e) { return reject(new Error('Cannot read the private key file ' + h.keyFile + ' (path on the machine where the agent runs)')); } }
+    if (!key && !h.password) return reject(new Error('No password or key file is set for this server'));
+    const conn = new SSH2(); let done = false, fp = '', mismatch = false;
+    const finish = (err, val) => { if (done) return; done = true; clearTimeout(timer); try { conn.end(); } catch (_) {} err ? reject(err) : resolve(val); };
+    const timer = setTimeout(() => finish(new Error('SSH timed out')), 30000);
+    conn.on('ready', () => { conn.exec(script, (err, stream) => { if (err) return finish(err); let out = ''; stream.on('data', d => { if (out.length < 400000) out += d; }); stream.stderr.on('data', () => {}); stream.on('close', () => finish(null, { out, fp })); }); });
+    conn.on('error', e => finish(new Error(mismatch ? 'The fingerprint of the server changed (' + fp + ') - it does not match the saved one. If the server was re-installed, open Host access, press Test and Save again; otherwise this may be an attack.' : 'SSH: ' + (e.level === 'client-authentication' ? 'login failed (wrong user or key)' : e.message))));
+    try {
+      if (h.password) conn.on('keyboard-interactive', (n, i, l, prompts, done) => done(prompts.map(() => h.password)));
+      conn.connect({ host: h.host, port: h.port || 22, username: h.user, privateKey: key, password: h.password || undefined, tryKeyboard: !!h.password, readyTimeout: 15000, hostHash: 'sha256',
+        hostVerifier: hex => { fp = 'SHA256:' + Buffer.from(hex, 'hex').toString('base64').replace(/=+$/, ''); if (h.trustAny) return true; if (!h.hostKey) { mismatch = false; return false; } if (fp !== h.hostKey) { mismatch = true; return false; } return true; } });
+    } catch (e) { finish(e); }
+  });
+}
+// ── separate agent process: proxy, watchdog, own listener ──────────────────────────────────────
+const _nodeHttp = require('http'), _nodeHttps = require('https');
+let _alertAgentInst = null;
+function _agentProxy(req, res) {
+  let u; try { u = new URL(ALERT_AGENT_URL + req.originalUrl); } catch (e) { return res.status(500).json({ ok: false, error: 'ALERT_AGENT_URL is not a valid URL' }); }
+  const lib = u.protocol === 'https:' ? _nodeHttps : _nodeHttp, headers = { 'content-type': req.headers['content-type'] || 'application/json', accept: 'application/json' };
+  if (req.headers['content-length']) headers['content-length'] = req.headers['content-length'];
+  if (process.env.AGENT_TOKEN) headers['x-agent-token'] = process.env.AGENT_TOKEN;
+  const pr = lib.request({ hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80), path: u.pathname + u.search, method: req.method, headers, timeout: 100000 }, pres => {
+    res.status(pres.statusCode || 502); res.setHeader('Content-Type', pres.headers['content-type'] || 'application/json'); pres.pipe(res);
+  });
+  pr.on('timeout', () => pr.destroy(new Error('timeout')));
+  pr.on('error', e => { if (!res.headersSent) res.status(503).json({ ok: false, agentDown: true, error: 'The Alert Agent is not running (' + (e.code || e.message) + '). It is a separate process - start it with start_agent.bat (or pm2). Until then NO database is monitored.' }); else res.end(); });
+  req.pipe(pr);
+}
+let _regMtime = 0;
+function _syncRegistryFromDisk() {            // agent process: pick up databases that were added/removed in the dashboard
+  if (ORADECK_ROLE !== 'agent') return;
+  try {
+    const m = fs.statSync(REGISTRY_FILE).mtimeMs; if (m === _regMtime) return; _regMtime = m;
+    const data = JSON.parse(fs.readFileSync(REGISTRY_FILE, 'utf8')), ids = new Set();
+    const rr = _registryRead(data);      // passwords are encrypted in the file: decrypt with the same key as the dashboard
+    rr.entries.forEach(db => { ids.add(db.id); _dbRegistry.set(db.id, db); });
+    rr.raw.forEach((c, id) => _rawPwById.set(id, c));
+    if (rr.failed.length && !_syncRegistryFromDisk._warned) { _syncRegistryFromDisk._warned = true; console.error('[agent] ✗ cannot decrypt the saved password of ' + rr.failed.join(', ') + ' - the agent must use the SAME ORADECK_SECRET_KEY / ' + path.basename(REGISTRY_KEY_FILE) + ' as the dashboard'); }
+    for (const id of Array.from(_dbRegistry.keys())) if (id !== 'default' && !ids.has(id)) {
+      _dbRegistry.delete(id);
+      for (const [key, mm] of [..._poolMeta]) if (mm.id === id) { _poolMeta.delete(key); _poolCache.delete(key); try { Promise.resolve(mm.pool.close(0)).catch(() => {}); } catch (_) {} }
+    }
+  } catch (e) { if (_regMtime !== -1) console.warn('[agent] cannot read the database list (' + REGISTRY_FILE + '):', e.message); _regMtime = -1; }
+}
+async function _alertSendMail(to, subject, html) {
+  if (!_nodemailer || typeof _nodemailer.createTransport !== 'function') throw new Error('nodemailer not installed. Run: npm install nodemailer');
+  const smtpUser = process.env.SMTP_USER || '', smtpPass = process.env.SMTP_PASS || '';
+  if (!smtpUser || (!smtpPass && !process.env.SMTP_HOST)) throw new Error('SMTP_USER / SMTP_PASS not set in .env (or set SMTP_HOST for a relay that needs no login)');
+  const cfg = _buildSmtpConfig(smtpUser);
+  const recipients = String(to).split(',').map(e => e.trim()).filter(Boolean).join(', ');
+  return _sendWithFallback(cfg, { from: `"Oracle DBA Tool" <${process.env.SMTP_FROM || smtpUser}>`, to: recipients, subject, html, text: 'OraDeck alert - please open this mail in an HTML-capable client.' });
+}
+// dashboard: checks the separate agent every minute and e-mails when it is down / stuck / back (the agent cannot report its own death)
+function _startAgentWatchdog() {
+  const downMin = Number(process.env.AGENT_DOWN_MIN) || 3, wd = { lastOk: Date.now(), down: false };
+  const probe = () => new Promise(resolve => {
+    let u; try { u = new URL(ALERT_AGENT_URL + '/api/alerts/agent/status'); } catch (e) { return resolve({ ok: false, error: 'ALERT_AGENT_URL is not valid' }); }
+    const headers = process.env.AGENT_TOKEN ? { 'x-agent-token': process.env.AGENT_TOKEN } : {};
+    const r = (u.protocol === 'https:' ? _nodeHttps : _nodeHttp).get({ hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80), path: u.pathname, headers, timeout: 8000 }, pres => {
+      let b = ''; pres.on('data', d => { b += d; if (b.length > 2e6) pres.destroy(); }); pres.on('end', () => { try { resolve({ ok: pres.statusCode === 200, st: JSON.parse(b), error: 'HTTP ' + pres.statusCode }); } catch (e) { resolve({ ok: false, error: 'unreadable answer' }); } });
+    });
+    r.on('timeout', () => r.destroy(new Error('timeout'))); r.on('error', e => resolve({ ok: false, error: e.code || e.message }));
+  });
+  const notify = async (subject, text) => {
+    console.warn('[agent-watchdog]', subject);
+    let to = ''; try { const c = JSON.parse(fs.readFileSync(path.join(__dirname, 'alert_agent', 'config.json'), 'utf8')); to = [c.emails, (c.escalation || {}).emails].filter(Boolean).join(','); } catch (e) {}
+    to = to || process.env.ALERT_FALLBACK_EMAILS || ''; if (!to) return;
+    try { await _alertSendMail(to, subject, '<div style="font-family:Segoe UI,Arial,sans-serif"><h3>' + subject.replace(/</g, '&lt;') + '</h3><p>' + text + '</p><p style="color:#888;font-size:11px">Sent by the OraDeck dashboard (agent watchdog).</p></div>'); } catch (e) { console.warn('[agent-watchdog] mail failed:', e.message); }
+  };
+  const tick = async () => {
+    const r = await probe(), bad = !r.ok ? 'it cannot be reached (' + r.error + ')' : r.st && r.st.stalled ? 'it is running but has not completed a monitoring cycle for a long time (stuck)' : '';
+    if (!bad) { wd.lastOk = Date.now(); if (wd.down) { wd.down = false; await notify('[OraDeck] Alert Agent is running again', 'Monitoring has resumed.'); } return; }
+    if (!wd.down && Date.now() - wd.lastOk >= downMin * 60000) { wd.down = true; await notify('[OraDeck] ALERT AGENT IS DOWN - databases are NOT being monitored', 'The Alert Agent has been down for more than ' + downMin + ' minutes: ' + bad + '. Start it again (start_agent.bat or pm2 restart oradeck-agent) and check its log.'); }
+  };
+  const t = setInterval(() => { tick().catch(() => {}); }, (Number(process.env.AGENT_WATCH_SEC) || 60) * 1000); if (t.unref) t.unref();
+}
+// agent process: own listener (localhost by default) + optional dead-man's-switch URL (e.g. healthchecks.io)
+function _startAgentProcess() {
+  const port = Number(process.env.AGENT_PORT) || 8090, host = process.env.AGENT_HOST || '127.0.0.1';
+  if (process.env.HEARTBEAT_URL) {
+    const fresh = () => { const i = _alertAgentInst; if (!i || i.refused || !i._status.lastCycleAt) return false; return Date.now() - i._status.lastCycleAt < Math.max(180000, ((i._cfg().intervalSec) || 60) * 3000); };
+    const ping = () => { if (!fresh()) return; try { const u = new URL(process.env.HEARTBEAT_URL); const r = (u.protocol === 'https:' ? _nodeHttps : _nodeHttp).get(u, { timeout: 10000 }, x => x.resume()); r.on('error', () => {}); r.on('timeout', () => r.destroy()); } catch (e) {} };
+    const t = setInterval(ping, 60000); if (t.unref) t.unref();
+  }
+  app.listen(port, host, () => {
+    console.log('✓ OraDeck ALERT AGENT (separate process) running on http://' + host + ':' + port + '   pid ' + process.pid);
+    console.log('  Dashboard must have  ALERT_AGENT_URL=http://' + (host === '0.0.0.0' ? '<this-host>' : host) + ':' + port + '  in its .env');
+  });
+}
+
+// ── Alert Agent (24x7 background monitoring + e-mail alerts) — module above ─────────────────────
+// Like history, it must NEVER stop the server from starting. Disable completely with ALERT_AGENT_DISABLED=1 in .env
+try {
+  if (process.env.ALERT_AGENT_DISABLED === '1') console.log('[alert-agent] disabled by ALERT_AGENT_DISABLED=1');
+  else if (ALERT_AGENT_URL && ORADECK_ROLE !== 'agent') { console.log('[alert-agent] runs as a separate process at', ALERT_AGENT_URL, '- this dashboard forwards to it and watches it'); _startAgentWatchdog(); }
+  else if (require('fs').existsSync(require('path').join(__dirname, 'alert_agent.js'))) {      // alert_agent.js is next to server.js and no ALERT_AGENT_URL: the agent runs on THIS server, inside the dashboard, on the same port (8080)
+    _alertAgentInst = require('./alert_agent.js').embed(app);
+    if (_alertAgentInst && _alertAgentInst.refused) console.log('[alert-agent] NOT started inside the dashboard: another agent already uses the folder alert_agent/ (see the message above).');
+    else console.log('[alert-agent] runs INSIDE this dashboard (same server, port 8080). To run it on another server instead: remove alert_agent.js from this server and set ALERT_AGENT_URL.');
+  }
+  else {                                                   // no alert_agent.js here and no ALERT_AGENT_URL: nothing to run
+    console.log('[alert-agent] not connected: put alert_agent.js next to server.js (agent on this server), or set ALERT_AGENT_URL=http://<agent-server>:8090 and AGENT_TOKEN in .env (agent on another server), then restart.');
+    app.use('/api/alerts', (req, res) => res.status(503).json({ ok: false, error: 'The Alert Agent is not connected. Put alert_agent.js next to server.js (same server), or set ALERT_AGENT_URL (and AGENT_TOKEN) in the dashboard .env (another server), then restart the dashboard.' }));
+  }
+} catch (e) { console.error('[alert-agent] NOT STARTED (server continues without it):', e && e.stack || e); }
+
 // ── Start server ──────────────────────────────────────────────────────────────
 // FIX: Create the connection pool BEFORE listening so the first dashboard
 // load doesn't pay the pool-initialization cost (was causing the initial flood
 // of timeout errors seen on startup).
-getPool(_activeDBId)
+if (ORADECK_ROLE === 'agent') _startAgentProcess();
+else getPool(_activeDBId)
   .then(() => {
     const server = app.listen(8080, () => {
       console.log('✓ Oracle AI proxy running on http://localhost:8080');
