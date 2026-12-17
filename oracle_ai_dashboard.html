@@ -4422,6 +4422,7 @@ body.light-mode #panel-alertagent{--vz-line:#0b8f73;--vz-warn:#c47a06;--vz-crit:
 #panel-alertagent .hs-f input{width:100%;box-sizing:border-box;background:var(--c-bg);color:var(--c-text);border:1px solid var(--c-border2);border-radius:9px;padding:8px 11px;font-size:12.5px;transition:border-color .15s,box-shadow .15s}
 #panel-alertagent .hs-f input::placeholder{color:var(--c-dim);opacity:.7} #panel-alertagent .hs-f input:focus{outline:0;border-color:var(--c-blue);box-shadow:0 0 0 3px rgba(91,157,249,.18)}
 #panel-alertagent .hs-ft{display:flex;align-items:center;gap:12px;flex-wrap:wrap} #panel-alertagent .hs-ft .h-res{font-size:11.5px;flex:1;min-width:140px;color:var(--c-muted);word-break:break-word}
+#panel-alertagent.aa-switching #aa-banner,#panel-alertagent.aa-switching #aa-status,#panel-alertagent.aa-switching #aa-viz,#panel-alertagent.aa-switching #aa-rt,#panel-alertagent.aa-switching #aa-active-card,#panel-alertagent.aa-switching #aa-tools-cleared,#panel-alertagent.aa-switching #aa-cleared{opacity:.35;pointer-events:none;transition:opacity .15s}
 #panel-alertagent .aa-tabbar{display:flex;gap:6px;overflow-x:auto;padding:0 0 0;margin:0 0 14px;border-bottom:1px solid var(--c-border2,rgba(255,255,255,.12))}
 #panel-alertagent .aa-tab{display:inline-flex;align-items:center;gap:8px;flex:0 0 auto;max-width:240px;background:transparent;color:var(--c-muted);border:1px solid transparent;border-bottom:0;border-radius:10px 10px 0 0;padding:9px 16px;font-size:13px;font-weight:600;cursor:pointer;margin-bottom:-1px;transition:background .15s,color .15s}
 #panel-alertagent .aa-tab:hover{color:var(--c-text);background:rgba(255,255,255,.04)}
@@ -29900,10 +29901,21 @@ function _aaCur() {
   const dd = _aaDashDb(); return String((all.find(d => String(d.id) === dd) || mon[0] || all[0]).id);
 }
 function _aaInScope(id) { const c = _aaCur(); return !c || String(id) === c; }
+let _aaChkDirty = false, _aaLoadSeq = 0;            // _aaChkDirty: threshold boxes edited but not saved yet
+['input', 'change'].forEach(ev => document.addEventListener(ev, e => { try { if(e.target && e.target.closest && e.target.closest('#aa-checks')) _aaChkDirty = true; } catch(_) {} }, true));
 function aaPickTab(id) {
-  _aaTab = String(id); try { localStorage.setItem('aa_tab', _aaTab); } catch(e) {}
-  _rt.db = ''; _rt.series = {}; _rt.win = null; _rt.built = false; _aaOpen = new Set(); _aaScope = _aaTab; _aaAdvDirty = true; try { const m = document.getElementById('aa-dbs-msg'); if(m) m.dataset.keep = ''; const h = document.getElementById('aa-host-msg'); if(h) h.textContent = ''; } catch(e) {}
-  aaLoad(false).then(() => { try { aaRenderConfig(); } catch(e) {} });
+  id = String(id); if(id === _aaCur()) return;
+  if(_aaChkDirty && !confirm('You changed the thresholds of ' + (_aaMine().get(_aaCur()) || 'this database') + ' but did not press "Save thresholds".\n\nSwitch to another database and lose these changes?')) return;
+  _aaChkDirty = false;
+  _aaTab = id; try { localStorage.setItem('aa_tab', _aaTab); } catch(e) {}
+  _rt.db = ''; _rt.series = {}; _rt.win = null; _rt.built = false; _aaOpen = new Set();
+  try { const m = document.getElementById('aa-dbs-msg'); if(m) m.dataset.keep = ''; const h = document.getElementById('aa-host-msg'); if(h) h.textContent = ''; const r = document.getElementById('aa-chk-res'); if(r) r.textContent = ''; } catch(e) {}
+  // everything that can be edited is redrawn AT ONCE for the new database, so what is on the screen and what Save writes always belong to the same database
+  try { _aaScope = id; aaRenderConfig(); } catch(e) {}
+  try { _aaAdvDirty = false; aaAdvRender(); } catch(e) {}
+  try { aaRenderTabs(window._aaLastSt, window._aaLastAll || []); aaRenderDbs(window._aaLastSt); } catch(e) {}
+  const pn = document.getElementById('panel-alertagent'); if(pn) pn.classList.add('aa-switching');     // the numbers / alerts below still belong to the previous database for a moment: dimmed until loaded
+  aaLoad(false).finally(() => { if(pn) pn.classList.remove('aa-switching'); });
 }
 function aaRenderTabs(st, allAlerts) {
   const el = document.getElementById('aa-tabs'); if(!el) return;
@@ -29927,7 +29939,7 @@ function _aaOnlyMine(list) { const m = _aaMine(); return (list || []).filter(a =
 function _aaFmt(t) { return t ? new Date(t).toLocaleString([], {hour12:false}) : '—'; }
 function _aaAgo(t) { if(!t) return '—'; const s=Math.max(0,Math.round((Date.now()-t)/1000)); return s<60?s+' s ago':s<3600?Math.round(s/60)+' min ago':s<86400?Math.round(s/3600)+' h ago':Math.round(s/86400)+' d ago'; }
 async function aaLoad(withConfig) {
-  const msg = document.getElementById('aa-msg');
+  const msg = document.getElementById('aa-msg'), seq = ++_aaLoadSeq;
   try {
     const [st, ls] = await Promise.all([_aaGet('/api/alerts/agent/status'), _aaGet('/api/alerts/list?state=active')]);
     let cl = {alerts:[]}; try { cl = await _aaGet('/api/alerts/list?state=cleared'); } catch(e) {}
@@ -29939,7 +29951,8 @@ async function aaLoad(withConfig) {
     _aaActive = myAlerts; _aaClearedAll = _aaOnlyMine(cl.alerts).filter(a => _aaInScope(a.dbId)); _aaLastDb = _aaDashDb(); aaRenderScope(); aaFillTools(); if(_aaAdvDirty) { _aaAdvDirty = false; aaAdvRender(); }
     await Promise.all(Array.from(_aaOpen).map(id => { const a = myAlerts.find(x => x.id === id); return a ? aaFetchTrend(a) : null; }));
     try { _aaDepl = await _aaGet('/api/alerts/deployment', undefined, 8000); } catch(e) { _aaDepl = null; }
-    aaRenderTabs(st, allMine); aaRenderStatus(st); try { aaRenderViz(st, myAlerts, _aaClearedAll); } catch(e) { console.warn('alert overview', e); } aaRenderAlerts(myAlerts); aaRenderCleared(_aaClearedAll); aaRenderDbs(st);
+    if(seq !== _aaLoadSeq) return;                     // a newer load (another tab was clicked meanwhile) has started: it draws, this old one must not
+    window._aaLastAll = allMine; aaRenderTabs(st, allMine); aaRenderStatus(st); try { aaRenderViz(st, myAlerts, _aaClearedAll); } catch(e) { console.warn('alert overview', e); } aaRenderAlerts(myAlerts); aaRenderCleared(_aaClearedAll); aaRenderDbs(st);
     aaBadge(st, allMine);
     if(msg) msg.textContent = 'Updated ' + new Date().toLocaleTimeString([], {hour12:false});
   } catch(e) {
@@ -30418,7 +30431,7 @@ async function aaSaveChecks(btn) {
     });
     if(btn) btn.disabled = true;
     const d = await _aaGet('/api/alerts/agent/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ overrides: { [_aaScope]: { checks } } })});
-    _aaCfg = d.config; res.style.color = 'var(--c-green)'; res.textContent = '✓ Thresholds saved'; setTimeout(() => { if(res.textContent === '✓ Thresholds saved') res.textContent = ''; }, 6000);
+    _aaCfg = d.config; _aaChkDirty = false; res.style.color = 'var(--c-green)'; res.textContent = '✓ Thresholds saved'; setTimeout(() => { if(res.textContent === '✓ Thresholds saved') res.textContent = ''; }, 6000);
     // redraw without losing e-mail / schedule edits that are not saved yet
     const keep = ['aa-emails', 'aa-interval'].map(id => { const e = document.getElementById(id); return [e, e && e.value]; }), en = document.getElementById('aa-enabled'), enV = en && en.checked;
     aaRenderConfig(); keep.forEach(([e, v]) => { if(e) e.value = v; }); if(en) en.checked = enV;
