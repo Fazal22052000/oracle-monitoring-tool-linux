@@ -113,22 +113,25 @@ function buildViews(endpoint, data, schema, table, tz) {
     if (keys.length) parts.push({ section: a.key === null ? 'items' : a.key, list: true, key: a.key, cols: keys.map(k => ({ label: k, keys: [k], kind: kindOf(vals[k]) })) });
   }
   if (!parts.length) return [];
-  const glob = new Map();      // column name -> kind (a name used with different kinds in several sections becomes text)
-  for (const pt of parts) {
-    const used = new Set();
-    for (const c of pt.cols) { c.name = colOf(c.label, used); const g = glob.get(c.name); if (g === undefined) glob.set(c.name, c.kind); else if (g !== c.kind) glob.set(c.name, 'text'); }
-  }
-  const gnames = [...glob.keys()].slice(0, 900);
-  const nullOf = k => k === 'number' ? 'NULL::numeric' : k === 'bool' ? 'NULL::boolean' : k === 'json' ? 'NULL::json' : 'NULL::text';
-  const selects = parts.map(pt => {
-    const byName = new Map(pt.cols.map(c => [c.name, c]));
-    const cols = gnames.map(n => (byName.has(n) ? expr(glob.get(n), pt.list ? 'e.item' : 'h.payload', byName.get(n).keys) : nullOf(glob.get(n))) + ' AS ' + qi(n));
-    if (!pt.list) return 'SELECT ' + metaCols(tz) + ", 'values'::text AS section, NULL::bigint AS row_no,\n  " + cols.join(',\n  ') + '\nFROM ' + T2 + ' h\n' + where + " AND json_typeof(h.payload) = 'object'";
-    const src = pt.key === null ? 'h.payload' : path('h.payload', [pt.key]);
-    return 'SELECT ' + metaCols(tz) + ', ' + ql(pt.section) + '::text AS section, e.ord::bigint AS row_no,\n  ' + cols.join(',\n  ') + '\nFROM ' + T2 + ' h\nCROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(' + src + ") = 'array' THEN " + src + ' END) WITH ORDINALITY AS e(item, ord)\n' + where + (pt.plain ? '' : " AND json_typeof(e.item) = 'object'");
+  // ONE VIEW PER SECTION: every list / group of single values of the panel gets its own view with ONLY its own columns
+  // (no NULL columns from other sections). The first section keeps the base name v_<panel>, the others are v_<panel>_<section>.
+  for (const pt of parts) { const used = new Set(); for (const c of pt.cols) c.name = colOf(c.label, used); }
+  const taken = new Set();
+  const mkName = suffix => { let n = viewName(endpoint, suffix), i = 2; while (taken.has(n)) n = viewName(endpoint, suffix + '_' + i++); taken.add(n); return n; };
+  const out = [];
+  parts.forEach((pt, idx) => {
+    const cols = pt.cols.map(c => expr(c.kind, pt.list ? 'e.item' : 'h.payload', c.keys) + ' AS ' + qi(c.name));
+    if (!cols.length) return;
+    let sql;
+    if (!pt.list) sql = 'SELECT ' + metaCols(tz) + ',\n  ' + cols.join(',\n  ') + '\nFROM ' + T2 + ' h\n' + where + " AND json_typeof(h.payload) = 'object'";
+    else {
+      const src = pt.key === null ? 'h.payload' : path('h.payload', [pt.key]);
+      sql = 'SELECT ' + metaCols(tz) + ', e.ord::bigint AS row_no,\n  ' + cols.join(',\n  ') + '\nFROM ' + T2 + ' h\nCROSS JOIN LATERAL json_array_elements(CASE WHEN json_typeof(' + src + ") = 'array' THEN " + src + ' END) WITH ORDINALITY AS e(item, ord)\n' + where + (pt.plain ? '' : " AND json_typeof(e.item) = 'object'");
+    }
+    const nm = mkName(idx === 0 ? '' : pt.section);
+    out.push({ name: nm, section: pt.section, sql: 'CREATE OR REPLACE VIEW ' + qi(schema) + '.' + qi(nm) + ' AS\n' + sql });
   });
-  const nm = viewName(endpoint, '');
-  return [{ name: nm, sql: 'CREATE OR REPLACE VIEW ' + qi(schema) + '.' + qi(nm) + ' AS\n' + selects.join('\nUNION ALL\n') }];
+  return out;
 }
 // one row per panel: what is stored, which view to read it from, how many snapshots
 function panelsViewSql(schema, table) {
@@ -212,8 +215,39 @@ module.exports = function installPostgres(app, currentDbId, opts, shared) {
     }
     return dbNames.get(String(id)) || null;
   }
+  // ── HEALTH: is PostgreSQL reachable? Checked every HISTORY_PG_HEALTH_SEC (default 30 s, only while PostgreSQL is the selected storage) and by every save.
+  //    Down -> log line + red banner in History Manager + red dot on the menu. Back -> log line. No e-mail. Nothing here writes to PostgreSQL (SELECT 1 only).
+  const HEALTH_SEC = Math.max(10, Number(process.env.HISTORY_PG_HEALTH_SEC) || 30);
+  const hs = { ok: null, since: 0, checkedAt: 0, lastOkAt: 0, lastErr: '', lastErrAt: 0, lost: 0, lastOutage: null };
+  const hActive = () => !!(shared.cfg && shared.cfg.backend === 'postgres');
+  const hDur = ms => { const m = Math.round(ms / 60000); return m < 1 ? 'less than 1 min' : m < 90 ? m + ' min' : m < 2880 ? Math.round(m / 60) + ' h' : Math.round(m / 1440) + ' days'; };
+  function healthOk() {
+    const now = Date.now(); hs.checkedAt = now; hs.lastOkAt = now;
+    if (hs.ok === false) {
+      const from = hs.since, lost = hs.lost; hs.lastOutage = { from, to: now, lost };
+      console.warn('[history] PostgreSQL is reachable again (was down ' + hDur(now - from) + ', ' + lost + ' snapshot(s) could not be saved)');
+    }
+    if (hs.ok !== true) hs.since = now;
+    hs.ok = true; hs.lost = 0;
+  }
+  function healthFail(e, fromSave) {
+    const now = Date.now(); hs.checkedAt = now; hs.lastErr = errLine(e); hs.lastErrAt = now;
+    if (hs.ok !== false) { hs.ok = false; hs.since = now; hs.lost = 0; console.warn('[history] PostgreSQL is DOWN: ' + hs.lastErr + ' - history snapshots cannot be saved'); }
+    if (fromSave) hs.lost++;
+  }
+  const downLike = e => isNetErr(e) || /^(08|28|53|57P)/.test(String((e && e.code) || ''));     // a connection / login / resource problem; a bad SQL or a missing table is NOT 'down'
+  async function healthTick() {
+    if (!hActive() || !configured() || !driverInstalled()) { if (!hActive() && hs.ok !== null) { hs.ok = null; hs.lost = 0; } return; }
+    let timer;
+    try { await Promise.race([query('SELECT 1'), new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('PostgreSQL did not answer within 15 s')), 15000); })]); healthOk(); }
+    catch (e) { healthFail(e, false); }
+    finally { clearTimeout(timer); }
+  }
+  { const t = setInterval(() => { healthTick().catch(() => {}); }, HEALTH_SEC * 1000); if (t.unref) t.unref(); const t0 = setTimeout(() => { healthTick().catch(() => {}); }, 5000); if (t0.unref) t0.unref(); }
+  const health = () => ({ ok: hs.ok, since: hs.since, checkedAt: hs.checkedAt, lastOkAt: hs.lastOkAt, lastErr: hs.lastErr, lastErrAt: hs.lastErrAt, lost: hs.lost, lastOutage: hs.lastOutage, everySec: HEALTH_SEC });
+
   // ── SAVE one snapshot (called by history_store.js instead of the Oracle INSERT) ──
-  async function save(it) {
+  async function saveRaw(it) {
     const sc0 = it.db;
     const u = await usage(sc0);
     if (u.paused) return { ok: false, why: 'PostgreSQL history is full (' + mbTxt(u.bytes) + ' of ' + mbTxt(MAX_BYTES_TOTAL) + ') - recording is PAUSED, nothing is saved (raise HISTORY_PG_MAX_MB or delete old history)' };
@@ -248,6 +282,10 @@ module.exports = function installPostgres(app, currentDbId, opts, shared) {
     }
     u.bytes += it.bytes; u.n++; if (u.bytes >= MAX_BYTES_TOTAL) u.paused = true;
     return { ok: true, why: 'saved' };
+  }
+  async function save(it) {                                       // reports every real save to the health check
+    try { const r = await saveRaw(it); if (r && r.ok) healthOk(); return r; }
+    catch (e) { if (downLike(e)) healthFail(e, true); throw e; }
   }
 
   // ── helpers for the readers ──
@@ -300,7 +338,7 @@ module.exports = function installPostgres(app, currentDbId, opts, shared) {
       const out = names.map(ep => {
         const st = stats[ep], cnt = st ? Number(st.cnt) : 0, bytes = st ? Number(st.bytes) : 0; totalBytes += bytes;
         const o = shared.outcome.get(s + '|' + ep);
-        return { endpoint: ep, label: CAT[ep] || ep, enabled: shared.isOn(ep), keepDays: (cfg.keepDays && cfg.keepDays[ep]) || null, collectable: shared.COLLECTABLE.has(ep), collect: shared.COLLECTABLE.has(ep) && cfg.collect[ep] !== false,
+        return { endpoint: ep, label: CAT[ep] || ep, enabled: shared.isOn(ep), keepDays: (cfg.keepDays && cfg.keepDays[ep]) || null, collectEvery: shared.everyOf ? shared.everyOf(ep) : ((cfg.collectEvery && cfg.collectEvery[ep]) || 0), collectable: shared.COLLECTABLE.has(ep), collect: shared.COLLECTABLE.has(ep) && cfg.collect[ep] !== false,
           status: shared.collectStatus[s + '|' + ep] || null, problem: o && !o.ok ? { ts: o.ts, msg: o.why } : null, readableViews: [], detailTables: [],
           snapshots: cnt, bytes, firstDay: st && st.mints ? dayStr(new Date(Number(st.mints))) : null, lastDay: st && st.maxts ? dayStr(new Date(Number(st.maxts))) : null };
       });
@@ -494,6 +532,52 @@ module.exports = function installPostgres(app, currentDbId, opts, shared) {
     } catch (e) { if (e && e.code === '42P01') return res.json({ snapshots: [], unreadable: 0 }); dbErr(res, e); }
   });
 
+  // ── CAPACITY PLANNING WITH HISTORY DATA ──  GET /api/history/capacity?days=30&horizon=90&headroom=30
+  // Same analysis as the Oracle-table store (history_capacity.js). READ ONLY. One sample per hour at most is read per panel.
+  // ALL registered databases live in this ONE table, so the other members of a Data Guard configuration (same DB_NAME, other scope) are found here
+  // and compared with the primary: that is the standby storage / memory check.
+  let CAP = null; try { CAP = require('./history_capacity'); } catch (e) { console.warn('[history] history_capacity.js not loaded - Capacity Planning with History Data is unavailable: ' + errLine(e)); }
+  const capCache = new Map();
+  async function loadSeriesPg(s, pk, from, to, bucket) {
+    const r = await query('SELECT DISTINCT ON (bk) snap_ts, p FROM (SELECT snap_ts, payload::text AS p, floor(snap_ts::numeric / $5::numeric) AS bk FROM ' + T() + ' WHERE scope = $1 AND panel_key = $2 AND snap_ts BETWEEN $3::numeric::bigint AND $4::numeric::bigint) x ORDER BY bk, snap_ts DESC', [s, pk, from, to, bucket]);
+    return r.rows.map(x => { try { return { ts: Number(x.snap_ts), data: JSON.parse(x.p) }; } catch (_) { return null; } }).filter(Boolean).sort((a, b) => a.ts - b.ts);
+  }
+  async function peersPg(s, now, mine) {
+    if (!mine || !mine.dbName) return [];
+    const r = await query('SELECT DISTINCT ON (scope) scope, snap_ts, payload::text AS p FROM ' + T() + " WHERE panel_key = 'capacity-snapshot' AND scope <> $1 AND snap_ts >= $2::numeric::bigint ORDER BY scope, snap_ts DESC LIMIT 50", [s, now - 3 * 86400000]);
+    const out = [];
+    for (const x of r.rows) {
+      try {
+        const d = JSON.parse(x.p);
+        if (String(d.dbName || '').toUpperCase() === String(mine.dbName).toUpperCase() && String(d.dbUniqueName || '') !== String(mine.dbUniqueName || '')) out.push({ scope: x.scope, name: d.dbUniqueName || x.scope, role: d.role || null, ts: Number(x.snap_ts), snapshot: d });
+      } catch (_) { /* skip */ }
+    }
+    return out;
+  }
+  router.get('/capacity', async (req, res) => {
+    try {
+      if (!CAP) return res.status(500).json({ error: 'history_capacity.js is missing - put it next to history_store.js and restart the server' });
+      const prm = CAP.parseParams(req.query), s = sc(), now = Date.now(), key = s + '|' + prm.days + '|' + prm.horizon + '|' + prm.headroom;
+      const hit = capCache.get(key); if (hit && now - hit.ts < 60000 && !req.query.fresh) return res.json(hit.body);
+      const t = await tableInfo();
+      if (!t.exists) return res.status(500).json({ error: 'table ' + t.name + ' does not exist in PostgreSQL - History Manager -> Table & SQL -> Create' });
+      const from = now - prm.days * 86400000, bucket = CAP.bucketMs(prm.days), series = {};
+      for (const pk of CAP.PANELS) series[pk] = await loadSeriesPg(s, pk, from, now, bucket);
+      const snaps = series[CAP.SNAP_PANEL], lastD = snaps.length ? snaps[snaps.length - 1].data : null;
+      let peers = []; try { peers = await peersPg(s, now, lastD); } catch (e) { /* peers are optional */ }
+      const rep = CAP.analyze({ series, peers, opts: { days: prm.days, horizon: prm.horizon, headroom: prm.headroom, now, retentionDays: (shared.cfg.keepDays && shared.cfg.keepDays['capacity-snapshot']) || shared.RETENTION_DAYS, intervalMin: (shared.everyOf && shared.everyOf('capacity-snapshot')) || shared.cfg.collectIntervalMin } });
+      const n = rep.quality.notes, cfg = shared.cfg;
+      if (!shared.isOn('capacity-snapshot')) n.push('Recording of the panel "Capacity snapshot" is switched OFF in History Manager (Panels list) - switch it ON.');
+      if (cfg.collect['capacity-snapshot'] === false) n.push('Background collection of "Capacity snapshot" is switched OFF in History Manager - switch it ON.');
+      if (!Array.isArray(cfg.dbAllow) || !cfg.dbAllow.includes(String(s).split('@')[0])) n.push('This database is not ticked in History Manager -> Databases to store: nothing is saved for it.');
+      if (!cfg.collectEnabled) n.push('The background collector is OFF - only panels opened in a browser are saved.');
+      const cs = shared.collectStatus[s + '|capacity-snapshot']; if (cs && !cs.ok) n.push('The collector could not read the capacity snapshot: ' + cs.msg);
+      const body = Object.assign(rep, { scope: s, backend: 'postgres', store: 'PostgreSQL ' + SCHEMA() + '.' + TABLE() });
+      capCache.set(key, { ts: now, body }); if (capCache.size > 60) capCache.delete(capCache.keys().next().value);
+      res.json(body);
+    } catch (e) { dbErr(res, e); }
+  });
+
   // ── Oracle-only things (SUMMARY backfill, detail tables): nothing to do here ──
   const notNeeded = { ok: true, backend: 'postgres', note: 'not needed with PostgreSQL: SUMMARY is written with every snapshot and the views read the JSON directly' };
   router.get('/detail-sql', (req, res) => res.type('text/plain').send('-- PostgreSQL: no detail tables needed (see GET /api/history/views-sql for the readable views).\n'));
@@ -546,7 +630,7 @@ module.exports = function installPostgres(app, currentDbId, opts, shared) {
           }
           const lastTs = Number(p.last_ts), ageMin = Math.round((now - lastTs) / 60000);
           if (o && !o.ok) add('bad', ep, 'last save attempt failed: ' + o.why);
-          else if (cfg.collectEnabled && now - lastTs > 2.5 * iv) add('warn', ep, 'newest snapshot is ' + ageMin + ' min old (expected every ' + cfg.collectIntervalMin + ' min)' + (st && !st.ok ? ' - collector: ' + st.msg : ''));
+          else if (cfg.collectEnabled && now - lastTs > 2.5 * (shared.expectMs ? shared.expectMs(ep, iv) : iv)) add('warn', ep, 'newest snapshot is ' + ageMin + ' min old (expected every ' + Math.round((shared.expectMs ? shared.expectMs(ep, iv) : iv) / 60000) + ' min)' + (st && !st.ok ? ' - collector: ' + st.msg : ''));
           else add('ok', ep, 'newest snapshot ' + ageMin + ' min old, ' + p.cnt + ' stored' + (p.last_con ? ', container ' + p.last_con : ''));
         }
       }
@@ -564,6 +648,6 @@ module.exports = function installPostgres(app, currentDbId, opts, shared) {
   });
 
   console.log('[history] PostgreSQL storage module loaded (inactive until History Manager -> "Store history in" -> PostgreSQL). ' + (configured() ? (URL_() ? 'URL ' + mask(URL_()) : 'PG* environment') + ', ' + SCHEMA() + '.' + TABLE() : 'POSTGRES_URL is not set yet'));
-  return { save, router, ping, info, shared };
+  return { save, router, ping, info, shared, health };
 };
 module.exports._test = { panelsViewSql, buildViews, mainViewSql, snake, colOf, viewName, qi, ql, expr, kindOf };
