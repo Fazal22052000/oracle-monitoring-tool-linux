@@ -2172,6 +2172,8 @@ module.exports = function init(app, deps) {
     if (!cfg.databases.includes(String(dbId))) return res.status(400).json({ ok: false, error: 'Database is not monitored' });
     if (!(m >= 0 && m <= 7 * 1440)) return res.status(400).json({ ok: false, error: 'Minutes must be 0-10080 (0 ends maintenance)' });
     if (m === 0) delete cfg.muted[dbId]; else cfg.muted[dbId] = Date.now() + m * 60000;
+    // show it in the panel at once (the checks themselves pick it up in the next round)
+    try { const pd = status.perDb[dbId], nm = (pd && pd.name) || String(dbId); if (m > 0) status.perDb[dbId] = { state: 'muted', until: cfg.muted[dbId], name: nm, at: Date.now() }; else if (pd && pd.state === 'muted') delete status.perDb[dbId]; } catch (e) {}
     try { writeJson(CFG_FILE, cfg); } catch (e) {} res.json({ ok: true, until: cfg.muted[dbId] || null });
   });
   // starts a check round and answers at once (a round can take a minute); the page watches `busy` / `lastCycleAt` in the status
