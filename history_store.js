@@ -26,7 +26,16 @@ const path = require('path');
 const http = require('http');
 
 const MAX_BYTES_TOTAL = (+process.env.HISTORY_MAX_MB || 2048) * 1048576;   // stop recording above this payload size (per container table)
-const GAP_MS = +process.env.HISTORY_GAP_MS || 1000;          // pause between two panels of one collection pass
+const GAP_MS = +process.env.HISTORY_GAP_MS || 3000;          // pause between two panels of one collection pass (was 1 s: too busy for a production database)
+// Gentle collector (all tunable): light panels are collected at every pass, heavy panels (AWR / ASH / Top SQL / audit / logs / schema ...) only every
+// HISTORY_HEAVY_MIN minutes; databases / containers are collected one after the other (HISTORY_PARALLEL at most at the same time);
+// a panel that answers slowly is asked less often (next ask after 30x its own run time).
+const HEAVY_MS = Math.max(0, +process.env.HISTORY_HEAVY_MIN || 0) * 60000;      // OFF by default: every panel follows the background-collector interval (or the time you set for that panel in History Manager)
+const AWR_MS = Math.max(0, +process.env.HISTORY_AWR_MIN || 0) * 60000;           // AWR panels: Oracle itself takes an AWR snapshot only about once an hour, so asking more often adds load but no new data
+const PARALLEL = Math.max(1, Math.min(4, Math.floor(+process.env.HISTORY_PARALLEL) || 1));
+const SLOW_MS = +process.env.HISTORY_SLOW_MS || 0;      // 0 = off (opt-in): a panel slower than this many ms is asked less often
+const AWR_PANELS = new Set(['awr/snapshots', 'performance-range']);
+const HEAVY = new Set(['ash', 'awr/snapshots', 'topsql', 'top-sql', 'performance-range', 'audit', 'failed-logins', 'privesc', 'users', 'schema', 'plsql/stats', 'plsql/owners', 'plsql/objects', 'logs/alert', 'logs/listener', 'logs/trace-files', 'rman', 'archivelog', 'datapump', 'scheduler', 'io-stats']);
 const RETENTION_DAYS = +process.env.HISTORY_RETENTION_DAYS || 30;
 const INTERVAL_MS    = (+process.env.HISTORY_INTERVAL_MIN || 5) * 60000;
 const MAX_BYTES      = (+process.env.HISTORY_MAX_KB || 16384) * 1024;
@@ -51,13 +60,16 @@ const CATALOG = {
   'logs/alert':'Logs - Alert log','logs/listener':'Logs - Listener','logs/trace-files':'Logs - Trace files','logs/diag-info':'Logs - Diag info',
   'rman':'RMAN','ash':'ASH','awr/snapshots':'AWR snapshots','redo':'Redo logs','scheduler':'Scheduler','datapump':'Data Pump','autotask':'Auto tasks',
   'dataguard':'Data Guard','rac':'RAC','users':'Users','audit':'Audit','privesc':'Privilege escalation','archivelog':'Archive logs',
-  'plsql/stats':'PL/SQL stats','plsql/owners':'PL/SQL owners','plsql/objects':'PL/SQL objects','failed-logins':'Failed logins'
+  'plsql/stats':'PL/SQL stats','plsql/owners':'PL/SQL owners','plsql/objects':'PL/SQL objects','failed-logins':'Failed logins',
+  'capacity-snapshot':'Capacity snapshot (for Capacity Planning with History Data)'
 };
 // endpoints that work with NO parameters, so the server can collect them by itself in the background
 const COLLECTABLE = new Set(['metrics','instances','top-sql','sessions','locks','tablespaces','performance','alerts','schema','anomaly-signals','io-stats',
   'pdbs-live','rman','ash','awr/snapshots','redo','scheduler','datapump','autotask','dataguard','rac','users','audit','privesc','archivelog',
   'plsql/stats','plsql/owners','failed-logins','logs/diag-info',
-  'topsql','logs/alert','logs/listener','logs/trace-files','performance-range','plsql/objects']);
+  'topsql','logs/alert','logs/listener','logs/trace-files','performance-range','plsql/objects','capacity-snapshot']);
+// panels that are collected less often than the background-collector interval unless you set a time for them in History Manager (minutes). Capacity data changes slowly: every 15 min is plenty and light for the database.
+const DEFAULT_EVERY = { 'capacity-snapshot': 15 };
 // the exact query string each panel sends by default, so collected snapshots match what the panel asks for (time-travel looks them up by it)
 const COLLECT_QS = {
   'rman': ['days=7'], 'archivelog': ['hours=24'], 'scheduler': ['filter=ALL&owner=ALL'], 'users': ['filter=ALL'],
@@ -79,6 +91,7 @@ const CFG_FILE = path.join(ROOT, '_config.json');
 let cfg = { enabled: {}, collect: {}, collectEnabled: true, collectIntervalMin: 5, collectAllContainers: false, historySchema: '', backend: 'oracle', dbAllow: null, keepDays: {} };   // backend: where history is stored - 'oracle' (this file) or 'postgres' (history_store_postgres.js)   // enabled[endpoint] === false -> not recorded
 try { cfg = Object.assign(cfg, JSON.parse(fs.readFileSync(CFG_FILE, 'utf8'))); } catch (_) {}
 const saveCfg = () => { try { fs.writeFileSync(CFG_FILE, JSON.stringify(cfg, null, 1)); } catch (_) {} };
+const everyOf = ep => ((cfg.collectEvery || {})[ep] || DEFAULT_EVERY[ep] || 0);      // minutes between two background collections of one panel (0 = every pass)
 const isOn = ep => cfg.enabled[ep] !== false;
 
 // ── table naming + DDL ──
@@ -260,27 +273,31 @@ function buildViews(endpoint, data, owner, withMeta) {
     const ents = c.list(); if (ents.length) parts.push({ section: a.key === null ? 'items' : a.key, list: true, key: a.key, ents });
   }
   if (!parts.length) return [];
-  // column names per section, then ONE global column list (same name in several sections = same column)
-  const glob = new Map();      // name -> { num, json }
-  for (const pt of parts) {
-    const used = fresh();
-    pt.cols = pt.ents.map(e => ({ ...e, name: colName(e.label, used) }));
-    for (const c of pt.cols) { const g = glob.get(c.name); if (!g) glob.set(c.name, { num: c.num }); else g.num = g.num && c.num; }
-  }
-  const gnames = [...glob.keys()].slice(0, 900);
+  // ONE VIEW PER SECTION: each list / group of single values of the panel gets its own view with ONLY its own columns (no NULL columns of other sections).
+  // The first section keeps the base name, the others are <base>_<SECTION>.
   const meta = "h.SNAP_ID, h.SNAP_TIME, TO_CHAR(h.SNAP_TIME, 'YYYY-MM-DD HH24:MI:SS') AS CAPTURED_AT, " + (withMeta ? 'h.DB_LABEL AS DATABASE_NAME, h.DB_ROLE AS DB_ROLE, ' : '') + 'h.CON_NAME AS CONTAINER, h.CON_ID AS CON_ID, ' + CT + ' AS CONTAINER_TYPE, h.QUERY_PARAMS AS PARAMETERS';
-  const selects = parts.map(pt => {
-    const byName = new Map(pt.cols.map(c => [c.name, c]));
-    const defs = (pt.list ? ['ROW_NO FOR ORDINALITY'] : []).concat(pt.cols.filter(c => glob.has(c.name) && gnames.includes(c.name)).map(c => c.name + (glob.get(c.name).num ? ' NUMBER' : ' VARCHAR2(4000)' + (c.json ? ' FORMAT JSON' : '')) + " PATH '" + q(c.path) + "'"));
-    if (!pt.list && !defs.length) return null;
-    const sel = gnames.map(n => byName.has(n) ? 'j.' + n : 'CAST(NULL AS ' + (glob.get(n).num ? 'NUMBER' : 'VARCHAR2(4000)') + ') AS ' + n).join(', ');
+  const taken = new Set();
+  const mkName = suffix => {
+    const full = suffix ? base + '_' + safeName(suffix) : base;
+    let n = full.length > 30 ? full.slice(0, 25) + '_' + hash4(full) : full, i = 2;
+    while (taken.has(n)) { const f2 = full + '_' + i++; n = f2.length > 30 ? f2.slice(0, 25) + '_' + hash4(f2) : f2; }
+    taken.add(n); return n;
+  };
+  const out = [];
+  parts.forEach((pt, idx) => {
+    const used = fresh();
+    pt.cols = pt.ents.map(e => ({ ...e, name: colName(e.label, used) })).slice(0, 900);
+    const defs = (pt.list ? ['ROW_NO FOR ORDINALITY'] : []).concat(pt.cols.map(c => c.name + (c.num ? ' NUMBER' : ' VARCHAR2(4000)' + (c.json ? ' FORMAT JSON' : '')) + " PATH '" + q(c.path) + "'"));
+    if (!pt.cols.length) return;
+    const sel = pt.cols.map(c => 'j.' + c.name).join(', ');
     const jt = pt.list && pt.key !== null ? "JSON_TABLE(h.PAYLOAD, '$' COLUMNS (NESTED PATH '$.\"" + q(pt.key) + "\"[*]' COLUMNS (\n    " + defs.join(',\n    ') + '\n  ))) j'
       : pt.list ? "JSON_TABLE(h.PAYLOAD, '$[*]' COLUMNS (\n  " + defs.join(',\n  ') + '\n)) j'
       : "JSON_TABLE(h.PAYLOAD, '$' COLUMNS (\n  " + defs.join(',\n  ') + '\n)) j';
-    return 'SELECT ' + meta + ", '" + q(pt.section) + "' AS SECTION, " + (pt.list ? 'j.ROW_NO' : 'CAST(NULL AS NUMBER) AS ROW_NO') + (sel ? ', ' + sel : '') + '\nFROM ' + T + ' h, ' + jt + "\nWHERE h.PANEL_KEY = '" + ep + "'";
-  }).filter(Boolean);
-  if (!selects.length) return [];
-  return [{ name: nm, sql: 'CREATE OR REPLACE VIEW ' + vq(owner, nm) + ' AS\n' + selects.join('\nUNION ALL\n') }];
+    const nm = mkName(idx === 0 ? '' : pt.section);
+    const sql = 'SELECT ' + meta + (pt.list ? ', j.ROW_NO' : '') + ', ' + sel + '\nFROM ' + T + ' h, ' + jt + "\nWHERE h.PANEL_KEY = '" + ep + "'";
+    out.push({ name: nm, section: pt.section, sql: 'CREATE OR REPLACE VIEW ' + vq(owner, nm) + ' AS\n' + sql });
+  });
+  return out;
 }
 
 // one row per panel (what is stored, how many snapshots, which view to read it from)
@@ -830,7 +847,7 @@ module.exports = function install(app, currentDbId, opts) {
 
   // history answers describe ONE database + container: never let a browser/proxy reuse them for another one
   // storage endpoints that are answered by history_store_postgres.js while PostgreSQL is selected (config / collect-now / collector / backend stay here)
-  const ALT_ROUTES = new Set(['/endpoints', '/table-info', '/setup', '/prune', '/delete', '/at', '/data', '/verify', '/views-sql', '/detail-sql', '/backfill', '/make-readable']);
+  const ALT_ROUTES = new Set(['/endpoints', '/table-info', '/setup', '/prune', '/delete', '/at', '/data', '/verify', '/capacity', '/views-sql', '/detail-sql', '/backfill', '/make-readable']);
   app.use('/api/history', (req, res, next) => {
     res.set({ 'Cache-Control': 'no-store, no-cache, must-revalidate', 'Pragma': 'no-cache', 'Expires': '0' }); res.removeHeader('ETag');
     if (mode() === 'postgres' && ALT_ROUTES.has(String(req.path).toLowerCase().replace(/\/{2,}/g, '/').replace(/\/+$/, ''))) return pgstore.router(req, res, next);
@@ -870,7 +887,7 @@ module.exports = function install(app, currentDbId, opts) {
       let totalBytes = 0;
       const out = names.map(ep => {
         const s = stats[ep], cnt = s ? Number(s.CNT) : 0, bytes = s ? Number(s.BYTES) : 0; totalBytes += bytes;
-        return { endpoint: ep, label: CATALOG[ep] || ep, enabled: isOn(ep), keepDays: (cfg.keepDays && cfg.keepDays[ep]) || null, collectable: COLLECTABLE.has(ep), collect: COLLECTABLE.has(ep) && cfg.collect[ep] !== false,
+        return { endpoint: ep, label: CATALOG[ep] || ep, enabled: isOn(ep), keepDays: (cfg.keepDays && cfg.keepDays[ep]) || null, collectEvery: everyOf(ep), collectable: COLLECTABLE.has(ep), collect: COLLECTABLE.has(ep) && cfg.collect[ep] !== false,
           status: collectStatus[db + '|' + ep] || null, problem: (() => { const o = outcome.get(db + '|' + ep); return o && !o.ok ? { ts: o.ts, msg: o.why } : null; })(),
           readableViews: (viewInfo.get(db + '|' + ep) || []).map(v => ({ name: v.name, ok: v.ok, error: v.err || null })), detailTables: (detailInfo.get(db + '|' + ep) || []).map(v => ({ table: v.table, rows: v.rows, ok: v.ok, error: v.err || null })), snapshots: cnt, bytes, firstDay: s && s.MINTS ? dayStr(new Date(Number(s.MINTS))) : null, lastDay: s && s.MAXTS ? dayStr(new Date(Number(s.MAXTS))) : null };
       });
@@ -1053,6 +1070,22 @@ module.exports = function install(app, currentDbId, opts) {
       if (b.collectAllContainers !== undefined) cfg.collectAllContainers = !!b.collectAllContainers;
       if ([5, 15, 30, 60].includes(+b.collectIntervalMin)) cfg.collectIntervalMin = +b.collectIntervalMin;
       saveCfg(); return res.json({ ok: true });
+    }
+    if (b.collectEvery !== undefined && b.items && typeof b.items === 'object') {      // {collectEvery:true, items:{ash:30, audit:60, sessions:0}}  all or nothing
+      const ents = Object.entries(b.items), bad = [];
+      for (const [ep, v] of ents) { const m = v === '' || v == null ? 0 : +v; if (!COLLECTABLE.has(ep)) bad.push(ep + ': not collected in the background'); else if (!(m === 0 || (Number.isInteger(m) && m >= 1 && m <= 10080))) bad.push((CATALOG[ep] || ep) + ': enter whole minutes from 1 to 10080 (empty = automatic)'); }
+      if (bad.length) return res.status(400).json({ error: bad.slice(0, 4).join('; ') + (bad.length > 4 ? ' ...' : '') });
+      if (!cfg.collectEvery || typeof cfg.collectEvery !== 'object') cfg.collectEvery = {};
+      for (const [ep, v] of ents) { const m = v === '' || v == null ? 0 : +v; if (m) cfg.collectEvery[ep] = m; else delete cfg.collectEvery[ep]; }
+      saveCfg(); return res.json({ ok: true, saved: ents.length, collectEvery: cfg.collectEvery });
+    }
+    if (b.collectEvery !== undefined) {               // {collectEvery:true, endpoint:'ash', minutes:30}  (0 = follow the background-collector interval)
+      const ep = String(b.endpoint || ''), m = b.minutes == null ? 0 : +b.minutes;
+      if (!COLLECTABLE.has(ep)) return res.status(400).json({ error: 'this panel is not collected in the background' });
+      if (!(m === 0 || (Number.isInteger(m) && m >= 1 && m <= 10080))) return res.status(400).json({ error: 'minutes must be a whole number from 1 to 10080 (0 = every background pass)' });
+      if (!cfg.collectEvery || typeof cfg.collectEvery !== 'object') cfg.collectEvery = {};
+      if (m) cfg.collectEvery[ep] = m; else delete cfg.collectEvery[ep];
+      saveCfg(); return res.json({ ok: true, endpoint: ep, collectEvery: m || 0 });
     }
     if (b.keepDays !== undefined) {                   // {keepDays:true, endpoint:'sessions', days:7} (days 0/null = back to the normal retention)
       const ep = String(b.endpoint || ''), d = b.days == null ? 0 : +b.days;
@@ -2056,7 +2089,10 @@ WHERE ROWNUM <= 10`,
 
   // ── background collector: the server itself calls the panel endpoints, so history is saved even when no browser is open ──
   let running = false, lastPass = lastPassPersisted;
-  const lastPrune = new Map();
+  const lastPrune = new Map(), lastAt = new Map(), lastDur = new Map();      // when each panel was last collected in the background, and how long it took
+  const TOL = () => Math.min(90000, cfg.collectIntervalMin * 15000);      // a pass never starts exactly on time: allow a little jitter
+  // the least time between two background collections of ONE panel: the time set for that panel in History Manager (0 = every pass), plus the optional env tiers
+  const minGap = (ep, dur) => Math.max(everyOf(ep) * 60000, HEAVY_MS && HEAVY.has(ep) ? HEAVY_MS : 0, AWR_MS && AWR_PANELS.has(ep) ? AWR_MS : 0, SLOW_MS && dur > SLOW_MS ? Math.min(dur * 30, 6 * 3600000) : 0);
   function callSelf(ep, dbId, qs, container) {
     return new Promise(resolve => {
       const r = http.get({ host: '127.0.0.1', port: port(), path: '/api/oracle/' + ep + '?_collector=1&dbId=' + encodeURIComponent(dbId) + (container ? '&container=' + encodeURIComponent(container) : '') + (qs ? '&' + qs : ''), timeout: 120000 }, resp => {
@@ -2109,11 +2145,13 @@ WHERE ROWNUM <= 10`,
       const ctxs = (await collectContexts(false)).filter(c => allowedDb(c.dbId));      // frozen for the WHOLE pass (a container switch half-way must not split one pass); only databases ticked in History Manager
       nCtx = ctxs.length;
       // every container is collected on its own connection pool, in parallel; inside one container panels run one after the other
-      await Promise.all(ctxs.map(async ctx => {
+      const runCtx = async ctx => {
         const sc = opts.scopeOf ? opts.scopeOf(ctx.dbId, ctx.container) : ctx.dbId, dbId = ctx.dbId;
         for (const ep of [...(COLLECTABLE.has('dataguard') ? ['dataguard'] : []), ...[...COLLECTABLE].filter(e => e !== 'dataguard')]) {      // Data Guard first: it tells the role (PRIMARY / STANDBY) that every other snapshot of this pass carries
           if (!isOn(ep)) continue;
           if (!force && cfg.collect[ep] === false) continue;
+          const nk = sc + '|' + ep; if (!force && lastAt.has(nk) && Date.now() - lastAt.get(nk) < Math.max(0, minGap(ep, lastDur.get(nk) || 0) - TOL())) continue;      // this panel has its own (longer) collect time and is not due yet
+          const tPanel = Date.now();
           let r = { ok: true, msg: '' };
           for (const qsDef of (COLLECT_QS[ep] || [''])) {
             const qs = typeof qsDef === 'function' ? qsDef() : qsDef;
@@ -2129,6 +2167,7 @@ WHERE ROWNUM <= 10`,
             const o2 = outcome.get(sc + '|' + ep);
             if (o2 && !o2.ok) r = { ok: false, msg: 'not saved: ' + o2.why };
           }
+          lastAt.set(nk, Date.now()); lastDur.set(nk, Date.now() - tPanel);
           collectStatus[sc + '|' + ep] = { ts: Date.now(), ok: r.ok, msg: r.msg };
           if (r.ok) okN++; else { failN++; console.warn('[history] collect failed for', sc, ep, '-', r.msg); }
           await sleep(GAP_MS);       // be gentle with the database
@@ -2139,7 +2178,8 @@ WHERE ROWNUM <= 10`,
           const pr = await postSelf('/api/history/prune?_collector=1&dbId=' + encodeURIComponent(dbId) + (ctx.container ? '&container=' + encodeURIComponent(ctx.container) : ''), {});
           if (pr && pr.deleted) console.log('[history] retention: deleted ' + pr.deleted + ' snapshot(s) older than ' + RETENTION_DAYS + ' days from ' + sc);
         }
-      }));
+      };
+      { let next = 0; await Promise.all(Array.from({ length: Math.min(PARALLEL, ctxs.length) }, async () => { while (next < ctxs.length) { const c = ctxs[next++]; try { await runCtx(c); } catch (e) { console.warn('[history] collect failed for', c.dbId, '-', errLine(e)); } } })); }
     } finally { running = false; saveState(lastPass); console.log('[history] collect pass done in ' + Math.round((Date.now() - t0) / 1000) + 's (' + nCtx + ' container' + (nCtx === 1 ? '' : 's') + '): ' + okN + ' ok, ' + failN + ' failed'); }
     return true;
   }
@@ -2191,6 +2231,50 @@ WHERE ROWNUM <= 10`,
         const r = await conn.execute(SQL.list(), { pk: S(ep), f: N(from), t: N(to) }, { outFormat: oracledb.OUT_FORMAT_OBJECT, maxRows: 200000 });
         res.json({ snapshots: r.rows.map(x => ({ ts: Number(x.SNAP_TS), q: x.QUERY_PARAMS || '' })), unreadable: 0 });
       });
+    } catch (e) { dbErr(res, e); }
+  });
+
+  // ── CAPACITY PLANNING WITH HISTORY DATA ──
+  // GET /api/history/capacity?days=30&horizon=90&headroom=30   (days: 7 / 15 / 30 / 60 / 90 ...)
+  // Reads the saved snapshots of THIS database + container from the Oracle history table (one sample per hour at most) and hands them to history_capacity.js,
+  // which is shared with the PostgreSQL store, so both give the same numbers. READ ONLY: it only SELECTs from the history table.
+  let CAP = null; try { CAP = require('./history_capacity'); } catch (e) { console.warn('[history] history_capacity.js not loaded - Capacity Planning with History Data is unavailable:', errLine(e)); }
+  const capCache = new Map();
+  async function loadSeriesOracle(conn, pk, from, to, bucket) {
+    const tb = tbl();
+    const ids = await conn.execute('SELECT SNAP_ID, SNAP_TS FROM (SELECT SNAP_ID, SNAP_TS, ROW_NUMBER() OVER (PARTITION BY TRUNC(SNAP_TS / :b) ORDER BY SNAP_TS DESC) RN FROM ' + tb + ' WHERE PANEL_KEY = :pk AND SNAP_TS BETWEEN :f AND :t) WHERE RN = 1 ORDER BY SNAP_TS',
+      { b: N(bucket), pk: S(pk), f: N(from), t: N(to) }, { outFormat: oracledb.OUT_FORMAT_OBJECT, maxRows: 5000 });
+    const list = ids.rows.map(x => Number(x.SNAP_ID)), out = [];
+    for (let i = 0; i < list.length; i += 100) {
+      const chunk = list.slice(i, i + 100), binds = {}; chunk.forEach((id, j) => { binds['i' + j] = N(id); });
+      const r = await conn.execute('SELECT SNAP_ID, SNAP_TS, PAYLOAD FROM ' + tb + ' WHERE SNAP_ID IN (' + chunk.map((_, j) => ':i' + j).join(',') + ') ORDER BY SNAP_TS', binds, LOB_STR);
+      for (const x of r.rows) { try { out.push({ ts: Number(x.SNAP_TS), data: JSON.parse(x.PAYLOAD) }); } catch (_) { /* an unreadable snapshot is skipped */ } }
+    }
+    return out;
+  }
+  function capNotes(sc, rep) {      // reasons why nothing / little is saved, in plain words
+    const n = rep.quality.notes;
+    if (!isOn('capacity-snapshot')) n.push('Recording of the panel "Capacity snapshot" is switched OFF in History Manager (Panels list) - switch it ON.');
+    if (cfg.collect['capacity-snapshot'] === false) n.push('Background collection of "Capacity snapshot" is switched OFF in History Manager - switch it ON.');
+    if (!allowedDb(sc)) n.push('This database is not ticked in History Manager -> Databases to store: nothing is saved for it.');
+    if (!cfg.collectEnabled) n.push('The background collector is OFF - only panels opened in a browser are saved.');
+    const cs = collectStatus[sc + '|capacity-snapshot']; if (cs && !cs.ok) n.push('The collector could not read the capacity snapshot: ' + cs.msg);
+  }
+  app.get('/api/history/capacity', async (req, res) => {
+    try {
+      if (!CAP) return res.status(500).json({ error: 'history_capacity.js is missing - put it next to history_store.js and restart the server' });
+      const prm = CAP.parseParams(req.query), sc = dbOf(req), now = Date.now(), key = sc + '|' + prm.days + '|' + prm.horizon + '|' + prm.headroom;
+      const hit = capCache.get(key); if (hit && now - hit.ts < 60000 && !req.query.fresh) return res.json(hit.body);
+      const from = now - prm.days * 86400000, bucket = CAP.bucketMs(prm.days), series = {};
+      await withConn(async conn => {
+        if (!(await tableExists(conn, sc))) throw new Error('history table ' + tbl() + ' does not exist in this container - History Manager -> Table & SQL -> Create');
+        for (const pk of CAP.PANELS) series[pk] = await loadSeriesOracle(conn, pk, from, now, bucket);
+      });
+      const rep = CAP.analyze({ series, peers: [], opts: { days: prm.days, horizon: prm.horizon, headroom: prm.headroom, now, retentionDays: (cfg.keepDays && cfg.keepDays['capacity-snapshot']) || RETENTION_DAYS, intervalMin: everyOf('capacity-snapshot') || cfg.collectIntervalMin } });
+      capNotes(sc, rep);
+      const body = Object.assign(rep, { scope: sc, backend: 'oracle', store: 'Oracle table ' + tbl() });
+      capCache.set(key, { ts: now, body }); if (capCache.size > 60) capCache.delete(capCache.keys().next().value);
+      res.json(body);
     } catch (e) { dbErr(res, e); }
   });
 
@@ -2252,14 +2336,14 @@ WHERE ROWNUM <= 10`,
           const last = Number(p.LAST_TS), ageMin = Math.round((now - last) / 60000);
           if (o && !o.ok) add('bad', ep, 'last save attempt failed: ' + o.why);
           else if (p.LAST_CON && con && String(p.LAST_CON) !== con.name) add('bad', ep, 'newest snapshot was taken in container ' + p.LAST_CON + ' but this view is ' + con.name);
-          else if (cfg.collectEnabled && now - last > 2.5 * iv) add('warn', ep, 'newest snapshot is ' + ageMin + ' min old (expected every ' + cfg.collectIntervalMin + ' min)' + (st && !st.ok ? ' - collector: ' + st.msg : ''));
+          else if (cfg.collectEnabled && now - last > 2.5 * Math.max(iv, everyOf(ep) * 60000, AWR_MS && AWR_PANELS.has(ep) ? AWR_MS : 0, HEAVY_MS && HEAVY.has(ep) ? HEAVY_MS : 0)) add('warn', ep, 'newest snapshot is ' + ageMin + ' min old (expected every ' + Math.round(Math.max(iv, everyOf(ep) * 60000, AWR_MS && AWR_PANELS.has(ep) ? AWR_MS : 0, HEAVY_MS && HEAVY.has(ep) ? HEAVY_MS : 0) / 60000) + ' min)' + (st && !st.ok ? ' - collector: ' + st.msg : ''));
           else add('ok', ep, 'newest snapshot ' + ageMin + ' min old, ' + p.CNT + ' stored' + (p.LAST_CON ? ', container ' + p.LAST_CON : ''));
         }
       });
     } catch (e) { add('bad', 'database', 'cannot talk to the database: ' + errLine(e)); }
     // collector health
     if (!Array.isArray(cfg.dbAllow) || !cfg.dbAllow.length) add('bad', 'databases', 'NO database is ticked in History Manager -> Databases to store: nothing is saved (tick the databases you want and press Save)');
-    else if (!allowedDb(s)) add('warn', 'databases', 'this database is not ticked in Databases to store: nothing is saved for it');
+    else if (!allowedDb(db)) add('warn', 'databases', 'this database is not ticked in Databases to store: nothing is saved for it');
     if (!cfg.collectEnabled) add('warn', 'collector', 'background collection is OFF - only panels opened in a browser are saved');
     else if (!lastPass) add('warn', 'collector', 'no collection pass has run yet');
     else if (!running && now - lastPass > 2.5 * iv) add('bad', 'collector', 'last pass was ' + Math.round((now - lastPass) / 60000) + ' min ago, but it should run every ' + cfg.collectIntervalMin + ' min');
@@ -2271,7 +2355,7 @@ WHERE ROWNUM <= 10`,
 
   // ── WHERE is history stored?  Oracle table (this file) or PostgreSQL (history_store_postgres.js) - chosen with the button in History Manager ──
   function storeInfo() {
-    return { backend: mode(), requested: cfg.backend, postgres: pgstore ? pgstore.info() : { available: false, driver: false, configured: false } };
+    return { backend: mode(), requested: cfg.backend, postgres: pgstore ? pgstore.info() : { available: false, driver: false, configured: false }, health: pgstore && typeof pgstore.health === 'function' ? pgstore.health() : null };
   }
   app.get('/api/history/backend', (req, res) => res.json(storeInfo()));
   // which registered databases get their history stored: GET the list (with the ticks), POST {allow:[ids]} to change it ({allow:null} = every database again)
@@ -2313,6 +2397,7 @@ WHERE ROWNUM <= 10`,
   try {
     pgstore = require('./history_store_postgres')(app, currentDbId, opts, {
       CATALOG, COLLECTABLE, cfg, collectStatus, outcome, isOn, RETENTION_DAYS, INTERVAL_MS, scope,
+      everyOf, expectMs: (ep, iv) => Math.max(iv, everyOf(ep) * 60000, AWR_MS && AWR_PANELS.has(ep) ? AWR_MS : 0, HEAVY_MS && HEAVY.has(ep) ? HEAVY_MS : 0),
       running: () => running, lastPass: () => lastPass, queueLen: () => queue.length, storeInfo,
       dbMeta: db => metaOf(db),
       clearThrottle: db => { for (const k of [...last.keys()]) if (k.startsWith(db + '|')) last.delete(k); }
