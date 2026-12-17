@@ -1,20 +1,23 @@
-{
-  "jayesh": {
-    "id": "jayesh",
-    "label": "Jayesh DB — jayesh@192.168.20.77:1521/tech",
-    "host": "192.168.20.77",
-    "port": "1521",
-    "service": "tech",
-    "user": "jayesh",
-    "password": "jayesh"
-  },
-  "fazal": {
-    "id": "fazal",
-    "label": "Fazal DB — fazal@192.168.2.148:1522/orcl",
-    "host": "192.168.2.148",
-    "port": "1522",
-    "service": "orcl",
+[
+  {
+    "id": "agent_orcl137",
+    "name": "ORCL137",
     "user": "fazal",
-    "password": "FAZAL"
+    "connectionString": "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.2.137)(PORT=1521))(CONNECT_DATA=(SERVER=DEDICATED)(SERVICE_NAME=orcl)))",
+    "password": "*** stored encrypted ***"
+  },
+  {
+    "id": "agent_orcl148",
+    "name": "ORCL148",
+    "user": "fazal",
+    "connectionString": "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.2.148)(PORT=1522))(CONNECT_DATA=(SERVER=DEDICATED)(SERVICE_NAME=orcl)))",
+    "password": "*** stored encrypted ***"
+  },
+  {
+    "id": "agent_orcl80",
+    "name": "ORCL80",
+    "user": "sys as sysdba",
+    "connectionString": "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.20.80)(PORT=1521))(CONNECT_DATA=(SERVER=DEDICATED)(SERVICE_NAME=cdb_data)))",
+    "password": "*** stored encrypted ***"
   }
-}
+]
