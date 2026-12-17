@@ -554,3 +554,15 @@ SELECT * FROM oradeck_panels;
 
 **Database hatana ho to:** Databases to store mein untick karke Save dabayiye. Purana data table mein bana rahega, naya store nahi hoga.
 
+
+
+
+
+
+
+
+
+==============================================================Agent==================================================================================
+ye sab agent ki files hai
+
+start_agent.bat, start_dashboard.bat, ecosystem.config.js, SEPARATE_AGENT.txt
